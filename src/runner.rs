@@ -656,12 +656,42 @@ impl Context {
             std::fs::create_dir_all(&dest)?;
             let mut progress = Progress::new("copy-back", &self.runner);
             progress.set_totals(None, Some(files.len() as u64));
-            let names = if let Some(agent_q) = self.ensure_agent().await? {
-                let mut agent = Agent::start(ssh, &agent_q).await?;
-                let got = agent
-                    .fetch(&self.remote_dir(), &files, &dest, &mut progress)
-                    .await?;
-                agent.quit().await?;
+            // The build is done by now: losing its binaries to a problem in
+            // the delta transfer would waste it, so that falls back to
+            // plain downloads instead of failing the command.
+            let via_agent = match self.ensure_agent().await {
+                Ok(Some(agent_q)) => {
+                    let fetched = async {
+                        let mut agent = Agent::start(ssh, &agent_q).await?;
+                        let got = agent
+                            .fetch(&self.remote_dir(), &files, &dest, &mut progress)
+                            .await?;
+                        agent.quit().await?;
+                        anyhow::Ok(got)
+                    }
+                    .await;
+                    match fetched {
+                        Ok(got) => Some(got),
+                        Err(e) => {
+                            progress.clear_status();
+                            eprintln!(
+                                "cargo-remote: delta copy-back failed ({}); downloading the files whole instead",
+                                display_safe(&format!("{e:#}"))
+                            );
+                            None
+                        }
+                    }
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    eprintln!(
+                        "cargo-remote: sync agent unavailable for copy-back ({}); downloading the files whole instead",
+                        display_safe(&format!("{e:#}"))
+                    );
+                    None
+                }
+            };
+            let names = if let Some(got) = via_agent {
                 got
             } else {
                 // Fallback: plain full-file downloads.

@@ -19,7 +19,7 @@ use crate::rsync;
 use crate::ssh::Ssh;
 
 /// Bump when the wire format changes; the client re-uploads the agent then.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Full version string printed by `__agent --version` and compared on probe.
 pub fn version_string() -> String {
@@ -58,6 +58,9 @@ mod tag {
     pub const FETCH_SIG: u8 = 13;
     pub const FETCHED: u8 = 14;
     pub const QUIT: u8 = 15;
+    /// A piece of a message too big for one frame; the message's own tag
+    /// comes on its last piece (see [`pieces`] and [`Reassembler`]).
+    pub const PART: u8 = 16;
 }
 
 const KIND_FILE: u8 = 0;
@@ -254,7 +257,74 @@ struct ErrMsg {
 // framing helpers
 // ---------------------------------------------------------------------------
 
-const MAX_FRAME: u32 = 512 * 1024 * 1024;
+/// The most one frame on the wire may hold. Writers never send more than
+/// [`PART_LEN`] in a frame; this is what a reader accepts from its peer.
+const MAX_FRAME: u32 = 64 * 1024 * 1024;
+
+/// How much of a message goes in one frame. A message longer than this is
+/// sent as `PART` frames and ends with a frame carrying its own tag, so a
+/// file's size is never bounded by a frame's (a debug binary is often over
+/// 1 GiB), and the idle timeout is measured between pieces, not across a
+/// whole file on a slow link.
+const PART_LEN: usize = 8 * 1024 * 1024;
+
+/// The most a reassembled message may hold: a whole file (or its delta) is
+/// one message, held in memory. The peer picks the length, so it is bounded.
+#[cfg(target_pointer_width = "64")]
+const MAX_MESSAGE: usize = 16 * 1024 * 1024 * 1024;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_MESSAGE: usize = 1024 * 1024 * 1024;
+
+/// `payload` as the frames that carry it: `PART` frames of `part_len`
+/// bytes, then the rest (possibly empty only when the payload is) under
+/// `tag`. A payload that fits goes as the single frame it always was.
+fn pieces(tag: u8, payload: &[u8], part_len: usize) -> impl Iterator<Item = (u8, &[u8])> {
+    let part_len = part_len.max(1);
+    // The last piece is never empty unless the payload is: keep 1..=part_len for it.
+    let parts = payload.len().saturating_sub(1) / part_len;
+    (0..=parts).map(move |i| {
+        let start = i * part_len;
+        if i == parts { (tag, &payload[start..]) } else { (tag::PART, &payload[start..start + part_len]) }
+    })
+}
+
+/// Puts a message's frames back together on the reading side.
+#[derive(Default)]
+struct Reassembler {
+    acc: Vec<u8>,
+}
+
+impl Reassembler {
+    /// Take one frame off the wire. Returns the whole message once its
+    /// last frame (any tag but `PART`) is in.
+    fn push(&mut self, tag: u8, payload: Vec<u8>) -> Result<Option<(u8, Vec<u8>)>> {
+        anyhow::ensure!(
+            self.acc.len().checked_add(payload.len()).is_some_and(|n| n <= MAX_MESSAGE),
+            "message too large: over {} bytes",
+            MAX_MESSAGE
+        );
+        if tag == tag::PART {
+            anyhow::ensure!(!payload.is_empty(), "empty message part");
+            if self.acc.is_empty() {
+                self.acc = payload;
+            } else {
+                self.acc.extend_from_slice(&payload);
+            }
+            return Ok(None);
+        }
+        if self.acc.is_empty() {
+            return Ok(Some((tag, payload)));
+        }
+        let mut whole = std::mem::take(&mut self.acc);
+        whole.extend_from_slice(&payload);
+        Ok(Some((tag, whole)))
+    }
+
+    /// Whether a message is half-received (the peer went away mid-file).
+    fn pending(&self) -> usize {
+        self.acc.len()
+    }
+}
 
 /// Bound on silence mid-protocol (a completed frame resets it).
 const FRAME_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
@@ -286,6 +356,7 @@ pub struct ChannelIo {
     buf: Vec<u8>,
     /// Captured remote stderr (tail), for error messages.
     stderr_tail: Vec<u8>,
+    parts: Reassembler,
 }
 
 impl ChannelIo {
@@ -294,10 +365,29 @@ impl ChannelIo {
             ch,
             buf: Vec::new(),
             stderr_tail: Vec::new(),
+            parts: Reassembler::default(),
         }
     }
 
+    /// The next whole message (its `PART` frames put back together).
     pub async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        loop {
+            let Some((tag, payload)) = self.read_raw_frame().await? else {
+                anyhow::ensure!(
+                    self.parts.pending() == 0,
+                    "agent channel closed in the middle of a message ({} bytes in); agent stderr tail: {}",
+                    self.parts.pending(),
+                    display_safe(&String::from_utf8_lossy(&self.stderr_tail))
+                );
+                return Ok(None);
+            };
+            if let Some(msg) = self.parts.push(tag, payload)? {
+                return Ok(Some(msg));
+            }
+        }
+    }
+
+    async fn read_raw_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         loop {
             if self.buf.len() >= 5 {
                 let len =
@@ -337,17 +427,16 @@ impl ChannelIo {
         }
     }
 
+    /// Send a message, in as many frames as it needs.
     pub async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
-        anyhow::ensure!(
-            payload.len() <= u32::MAX as usize,
-            "frame payload too large: {}",
-            payload.len()
-        );
-        let mut v = Vec::with_capacity(5 + payload.len());
-        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        v.push(tag);
-        v.extend_from_slice(payload);
-        self.ch.data_bytes(v).await?;
+        anyhow::ensure!(payload.len() <= MAX_MESSAGE, "message too large: {} bytes", payload.len());
+        for (t, piece) in pieces(tag, payload, PART_LEN) {
+            let mut v = Vec::with_capacity(5 + piece.len());
+            v.extend_from_slice(&(piece.len() as u32).to_le_bytes());
+            v.push(t);
+            v.extend_from_slice(piece);
+            self.ch.data_bytes(v).await?;
+        }
         Ok(())
     }
 
@@ -365,10 +454,24 @@ impl ChannelIo {
 struct StdIo {
     r: tokio::io::Stdin,
     w: tokio::io::Stdout,
+    parts: Reassembler,
 }
 
 impl StdIo {
+    /// The next whole message (its `PART` frames put back together).
     async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+        loop {
+            let Some((tag, payload)) = self.read_raw_frame().await? else {
+                anyhow::ensure!(self.parts.pending() == 0, "client disconnected in the middle of a message");
+                return Ok(None);
+            };
+            if let Some(msg) = self.parts.push(tag, payload)? {
+                return Ok(Some(msg));
+            }
+        }
+    }
+
+    async fn read_raw_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         use tokio::io::AsyncReadExt;
         let mut lenb = [0u8; 4];
         match self.r.read_exact(&mut lenb).await {
@@ -385,18 +488,17 @@ impl StdIo {
         Ok(Some((tag[0], payload)))
     }
 
+    /// Send a message, in as many frames as it needs.
     async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        anyhow::ensure!(
-            payload.len() <= u32::MAX as usize,
-            "frame payload too large: {}",
-            payload.len()
-        );
-        let mut v = Vec::with_capacity(5 + payload.len());
-        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        v.push(tag);
-        v.extend_from_slice(payload);
-        self.w.write_all(&v).await?;
+        anyhow::ensure!(payload.len() <= MAX_MESSAGE, "message too large: {} bytes", payload.len());
+        for (t, piece) in pieces(tag, payload, PART_LEN) {
+            let mut head = [0u8; 5];
+            head[..4].copy_from_slice(&(piece.len() as u32).to_le_bytes());
+            head[4] = t;
+            self.w.write_all(&head).await?;
+            self.w.write_all(piece).await?;
+        }
         self.w.flush().await?;
         Ok(())
     }
@@ -904,6 +1006,7 @@ pub async fn serve() -> Result<()> {
     let mut io = StdIo {
         r: tokio::io::stdin(),
         w: tokio::io::stdout(),
+        parts: Reassembler::default(),
     };
     io.write_json(
         tag::HELLO,
@@ -1254,6 +1357,48 @@ mod tests {
         assert_eq!(got.path, "a/b.rs");
         assert!(got.delta);
         assert_eq!(data, b"payload-bytes");
+    }
+
+    #[test]
+    fn a_message_of_any_size_survives_its_frames() {
+        for len in [0usize, 1, 9, 10, 11, 20, 21, 95, 100, 101, 1000] {
+            let payload: Vec<u8> = (0..len).map(|i| (i * 7 % 251) as u8).collect();
+            let frames: Vec<(u8, Vec<u8>)> = pieces(tag::FETCHED, &payload, 10).map(|(t, p)| (t, p.to_vec())).collect();
+            // One frame when it fits; every frame but the last is a full PART.
+            assert_eq!(frames.len(), len.max(1).div_ceil(10), "{len}");
+            assert_eq!(frames.last().unwrap().0, tag::FETCHED);
+            for (t, p) in &frames[..frames.len() - 1] {
+                assert_eq!((*t, p.len()), (tag::PART, 10), "{len}");
+            }
+            assert!(len == 0 || !frames.last().unwrap().1.is_empty(), "{len}");
+            let mut r = Reassembler::default();
+            let mut got = None;
+            for (t, p) in frames {
+                assert!(got.is_none());
+                got = r.push(t, p).unwrap();
+            }
+            assert_eq!(got, Some((tag::FETCHED, payload)), "{len}");
+            assert_eq!(r.pending(), 0);
+        }
+    }
+
+    #[test]
+    fn frames_stay_small_whatever_the_file() {
+        // What broke on a 1 GiB debug binary: one frame per file.
+        assert!(PART_LEN as u64 <= MAX_FRAME as u64);
+        let big = vec![0u8; PART_LEN * 2 + 5];
+        assert!(pieces(tag::PUT, &big, PART_LEN).all(|(_, p)| p.len() <= PART_LEN));
+        assert_eq!(pieces(tag::PUT, &big, PART_LEN).count(), 3);
+    }
+
+    #[test]
+    fn a_message_cut_short_or_malformed_is_refused() {
+        let mut r = Reassembler::default();
+        assert!(r.push(tag::PART, vec![1, 2, 3]).unwrap().is_none());
+        assert_eq!(r.pending(), 3);
+        assert!(Reassembler::default().push(tag::PART, Vec::new()).is_err());
+        // Messages between parts keep their own tags.
+        assert_eq!(Reassembler::default().push(tag::DONE, vec![9]).unwrap(), Some((tag::DONE, vec![9])));
     }
 
     #[test]

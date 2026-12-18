@@ -451,9 +451,9 @@ fn agent_version_line_includes_self_hash() {
     assert!(out.status.success());
     let line = String::from_utf8(out.stdout).unwrap();
     let line = line.trim();
-    //  "2-<semver>+<24 hex>" — a version alone never passes the check.
+    //  "<protocol>-<semver>+<24 hex>" — a version alone never passes the check.
     let (ver, hash) = line.rsplit_once('+').expect("version line must carry hash");
-    assert!(ver.starts_with("2-"), "{ver}");
+    assert!(ver.starts_with("3-"), "{ver}");
     assert_eq!(hash.len(), 24, "{hash}");
     assert!(hash.chars().all(|c| c.is_ascii_hexdigit()), "{hash}");
 }

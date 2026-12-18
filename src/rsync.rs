@@ -100,13 +100,21 @@ pub fn sig_from_bytes(mut buf: &[u8]) -> anyhow::Result<Vec<BlockSig>> {
 const OP_COPY: u8 = 1;
 const OP_LITERAL: u8 = 2;
 
+/// The longest run one literal op carries. Its length is a u32 on the
+/// wire, so a longer run (a new 5 GiB file) goes as several ops rather than
+/// a length that wraps.
+const LITERAL_MAX: usize = 1 << 30;
+
 fn emit_literal(out: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.is_empty() {
-        return;
+    emit_literal_in(out, bytes, LITERAL_MAX);
+}
+
+fn emit_literal_in(out: &mut Vec<u8>, bytes: &[u8], max: usize) {
+    for run in bytes.chunks(max.clamp(1, u32::MAX as usize)) {
+        out.push(OP_LITERAL);
+        out.extend_from_slice(&(run.len() as u32).to_le_bytes());
+        out.extend_from_slice(run);
     }
-    out.push(OP_LITERAL);
-    out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    out.extend_from_slice(bytes);
 }
 
 /// Generate a delta that transforms the file described by `sigs` into `new`.
@@ -227,6 +235,20 @@ pub fn patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_literal_is_several_ops_and_patches_back() {
+        let new: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
+        let mut d = Vec::new();
+        emit_literal_in(&mut d, &new, 64);
+        // 15 full runs and one of 40, each with its 5-byte head.
+        assert_eq!(d.len(), new.len() + 16 * 5);
+        assert_eq!(patch(&[], &d, BLOCK_LEN, new.len()).unwrap(), new);
+        let mut none = Vec::new();
+        emit_literal_in(&mut none, &[], 64);
+        assert!(none.is_empty());
+        assert!(LITERAL_MAX <= u32::MAX as usize);
+    }
 
     /// xorshift for reproducible pseudo-random data without a rand dep.
     fn noise(len: usize, mut seed: u64) -> Vec<u8> {
