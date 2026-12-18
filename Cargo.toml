@@ -2,8 +2,10 @@
 name = "cargo-remote"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "Compile Rust projects on a remote server over SSH, with cached incremental source sync"
 license = "MIT"
+repository = "https://github.com/portlandhodl/cargo-remote"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

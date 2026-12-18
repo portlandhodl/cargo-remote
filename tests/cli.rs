@@ -102,7 +102,7 @@ fn dry_run_tar_gz_mode() {
     let err = stderr(&out);
     assert!(err.contains("gzip -c"), "missing local gzip: {err}");
     assert!(err.contains("gzip -dc"), "missing remote gunzip: {err}");
-    assert!(err.contains("tar --exclude=./target"), "missing tar: {err}");
+    assert!(err.contains("tar -C "), "missing tar: {err}");
 }
 
 #[test]

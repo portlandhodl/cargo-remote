@@ -144,6 +144,17 @@ impl HostKeyHandler {
     }
 }
 
+/// The server couldn't be reached (this time).
+#[derive(Debug)]
+struct Unreachable(String);
+
+impl std::fmt::Display for Unreachable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Unreachable {}
+
 /// Expand a leading `~/` in a path from ssh config.
 fn expand_home(p: &std::path::Path) -> PathBuf {
     let s = p.to_string_lossy();
@@ -160,6 +171,23 @@ impl Ssh {
     /// authenticate. When `interactive`, unknown host keys may be confirmed
     /// at a prompt.
     pub async fn connect(alias: &str, interactive: bool) -> Result<Ssh> {
+        // Servers refuse or drop a share of connections when many arrive at
+        // once (MaxStartups), and networks blink: worth a few tries. What
+        // won't change by itself (host key, login, config) isn't retried.
+        let mut tries = 0;
+        loop {
+            match Self::connect_once(alias, interactive).await {
+                Err(e) if e.is::<Unreachable>() && tries < 4 => {
+                    tries += 1;
+                    eprintln!("cargo-remote: {e:#}; trying again ({tries}/4)");
+                    tokio::time::sleep(Duration::from_millis(500 << tries)).await;
+                }
+                res => return res,
+            }
+        }
+    }
+
+    async fn connect_once(alias: &str, interactive: bool) -> Result<Ssh> {
         // Fail closed on config parse errors: silently guessing defaults
         // (wrong hostname/port/user, dropped ProxyCommand/StrictHostKeyChecking)
         // can steer the connection to the wrong machine.
@@ -258,17 +286,23 @@ impl Ssh {
             }
         };
         let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connect_fut).await {
-            Err(_) => bail!("{alias}: SSH connect to {hostname}:{port} timed out"),
+            Err(_) => return Err(Unreachable(format!("{alias}: SSH connect to {hostname}:{port} timed out")).into()),
             Ok(res) => res.map_err(|e| {
                 if let Some(reason) = rejection.lock().unwrap().take() {
                     anyhow!("{reason}")
                 } else {
-                    anyhow!("{alias}: SSH connect to {hostname}:{port} failed: {e:#}")
+                    let text = format!("{e:#}");
+                    let failed = format!("{alias}: SSH connect to {hostname}:{port} failed: {text}");
+                    // A name that doesn't resolve is a typo, most often.
+                    if text.contains("lookup") { anyhow!("{failed}") } else { Unreachable(failed).into() }
                 }
             })?,
         };
 
-        authenticate(&mut handle, alias, &user, &cfg).await?;
+        if let Err(e) = authenticate(&mut handle, alias, &user, &cfg).await {
+            // Dropped in the middle of logging in, rather than turned down.
+            return Err(if handle.is_closed() { Unreachable(format!("{e:#}")).into() } else { e });
+        }
 
         Ok(Ssh {
             handle,
@@ -317,11 +351,10 @@ impl Ssh {
                 .context("request pty")?;
         }
         ch.exec(true, cmd).await.context("exec remote command")?;
-        if !pty {
-            ch.eof().await?;
-        }
-
+        // Without a pty stdin stays open, unused: its closing is how the
+        // server learns we are gone.
         let (mut rd, wr) = ch.split();
+        let mut held = None;
         let stdin_task = if pty {
             // Read stdin on a plain OS thread instead of tokio::io::stdin():
             // the latter uses an uncancellable blocking read that keeps the
@@ -353,14 +386,17 @@ impl Ssh {
                 let _ = wr.eof().await;
             }))
         } else {
+            held = Some(wr);
             None
         };
 
         let mut out = tokio::io::stdout();
         let mut err = tokio::io::stderr();
         let mut code = None;
+        let mut signal = None;
         while let Some(msg) = rd.wait().await {
             match msg {
+                ChannelMsg::ExitSignal { signal_name, .. } => signal = Some(format!("{signal_name:?}")),
                 ChannelMsg::Data { data } => {
                     out.write_all(&data).await?;
                     out.flush().await?;
@@ -377,7 +413,15 @@ impl Ssh {
         if let Some(t) = stdin_task {
             t.abort();
         }
-        Ok(code.unwrap_or(255))
+        drop(held);
+        match (code, signal) {
+            (Some(c), _) => Ok(c),
+            (None, Some(sig)) => {
+                eprintln!("cargo-remote: the remote command was killed ({sig})");
+                Ok(128)
+            }
+            (None, None) => bail!("connection to {} lost before the command finished", self.info.host),
+        }
     }
 
     /// Run `cmd`, capturing stdout; remote stderr goes to our stderr.
@@ -527,6 +571,8 @@ async fn authenticate(
     cfg: &russh_config::Config,
 ) -> Result<()> {
     let rsa_hash = handle.best_supported_rsa_hash().await?.flatten();
+    // A key we won't use must not keep the next one from being tried.
+    let mut refused = None;
 
     // 1) ssh-agent.
     if let Ok(mut agent) = AgentClient::connect_env().await
@@ -537,7 +583,10 @@ async fn authenticate(
                 AgentIdentity::PublicKey { key, .. } => key,
                 AgentIdentity::Certificate { .. } => continue,
             };
-            check_rsa_policy(alias, key.algorithm(), rsa_hash)?;
+            if let Err(e) = check_rsa_policy(alias, key.algorithm(), rsa_hash) {
+                refused = Some(e);
+                continue;
+            }
             if let Ok(res) = handle
                 .authenticate_publickey_with(user.to_string(), key, rsa_hash, &mut agent)
                 .await
@@ -576,7 +625,10 @@ async fn authenticate(
         let Ok(key) = load_secret_key(&path, None) else {
             continue; // missing or passphrase-protected
         };
-        check_rsa_policy(alias, key.public_key().algorithm(), rsa_hash)?;
+        if let Err(e) = check_rsa_policy(alias, key.public_key().algorithm(), rsa_hash) {
+            refused = Some(e);
+            continue;
+        }
         if let Ok(res) = handle
             .authenticate_publickey(
                 user.to_string(),
@@ -589,6 +641,9 @@ async fn authenticate(
         }
     }
 
+    if let Some(e) = refused {
+        return Err(e);
+    }
     bail!(
         "{alias}: authentication failed for {user}.\n  \
          No ssh-agent identity or passphrase-less key file worked.\n  \

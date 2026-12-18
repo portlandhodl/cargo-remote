@@ -8,18 +8,55 @@
 //! Frame: `[u32 LE payload_len][u8 tag][payload]`.
 //! Control payloads are JSON; bulk payloads (SIG/PUT/FETCHED) are
 //! `[u32 json_len][header json][raw bytes]`.
+//!
+//! File contents travel in parts of at most [`PART`] bytes, each a delta or
+//! raw, so neither side ever holds a whole file: size is no limit. The last
+//! part carries a hash of the whole file, checked before it replaces the old.
 
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
+use crate::filter::Filter;
 use crate::progress::Progress;
 use crate::rsync;
 use crate::ssh::Ssh;
 
 /// Bump when the wire format changes; the client re-uploads the agent then.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// This program's own source, to build the agent on a server our binary
+/// can't run on (another system or CPU, an older libc).
+pub const SOURCE: &[(&str, &str)] = &[
+    ("Cargo.toml", include_str!("../Cargo.toml")),
+    ("Cargo.lock", include_str!("../Cargo.lock")),
+    ("src/agent.rs", include_str!("agent.rs")),
+    ("src/cli.rs", include_str!("cli.rs")),
+    ("src/config.rs", include_str!("config.rs")),
+    ("src/filter.rs", include_str!("filter.rs")),
+    ("src/main.rs", include_str!("main.rs")),
+    ("src/progress.rs", include_str!("progress.rs")),
+    ("src/project.rs", include_str!("project.rs")),
+    ("src/rsync.rs", include_str!("rsync.rs")),
+    ("src/runner.rs", include_str!("runner.rs")),
+    ("src/ssh.rs", include_str!("ssh.rs")),
+    ("src/sshcfg.rs", include_str!("sshcfg.rs")),
+    ("src/transfer.rs", include_str!("transfer.rs")),
+];
+
+/// Short hash of [`SOURCE`]: names the agent built from it.
+pub fn source_tag() -> String {
+    use blake2::Digest;
+    let mut h = blake2::Blake2b512::new();
+    for (name, text) in SOURCE {
+        h.update(name.as_bytes());
+        h.update([0]);
+        h.update(text.as_bytes());
+        h.update([0]);
+    }
+    hash_hex(h)[..16].to_string()
+}
 
 /// Full version string printed by `__agent --version` and compared on probe.
 pub fn version_string() -> String {
@@ -81,11 +118,16 @@ pub struct FileMeta {
     pub link: Option<String>,
 }
 
+impl FileMeta {
+    pub fn is_dir(&self) -> bool {
+        self.kind == KIND_DIR
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SyncReq {
     root: String,
-    delete: bool,
-    excludes: Vec<String>,
+    filter: Filter,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -110,7 +152,7 @@ struct SigHdr {
     block_len: u32,
 }
 
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 struct FileHdr {
     path: String,
     #[serde(default)]
@@ -130,10 +172,19 @@ struct FileHdr {
     /// For FETCHED: false when the file does not exist on the sender.
     #[serde(default)]
     exists: bool,
-    /// Length of the new file — bounds patch() output on delta payloads.
+    /// Length of the whole new file.
     #[serde(default)]
     len: u64,
+    /// Bytes of the file this part makes (bounds what a delta may write).
+    #[serde(default)]
+    part_len: u64,
+    /// On the last part: hash of the whole file.
+    #[serde(default)]
+    hash: Option<String>,
 }
+
+/// Most file content in one frame.
+const PART: usize = 8 << 20;
 
 fn hdr_block_len(h: u32) -> usize {
     if h == 0 { rsync::BLOCK_LEN } else { h as usize }
@@ -190,47 +241,73 @@ pub(crate) fn display_safe(s: &str) -> String {
         .collect()
 }
 
-/// Read a file for hashing/serving where no walk metadata is available:
-/// symlink components are refused (O_NOFOLLOW on unix) so a planted link
-/// cannot steer the read outside the tree.
-fn read_no_follow(path: &Path) -> std::io::Result<Vec<u8>> {
+/// Open a file for reading, refusing a symlink in its place (O_NOFOLLOW on
+/// unix) so a planted link cannot steer the read outside the tree.
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
     let mut oo = std::fs::OpenOptions::new();
     oo.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        oo.custom_flags(libc::O_NOFOLLOW);
+        // Nonblocking: a FIFO swapped in must not hang us.
+        oo.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let mut file = oo.open(path)?;
-    let mut data = Vec::new();
+    let file = oo.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    Ok(file)
+}
+
+/// The error for a file that was edited while being sent; a run that meets
+/// it starts the sync over.
+#[derive(Debug)]
+pub struct Changed(String);
+
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "file changed during sync: {}", self.0)
+    }
+}
+impl std::error::Error for Changed {}
+
+/// Open a file being sent, refusing symlinks swapped in after the walk and
+/// verifying it still matches the walked metadata.
+fn open_for_send(root: &Path, m: &FileMeta) -> Result<std::fs::File> {
+    let changed = || Changed(m.path.clone());
+    let file = match open_no_follow(&root.join(&m.path)) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(e).with_context(|| format!("cannot read {}", m.path));
+        }
+        Err(_) => return Err(changed().into()),
+    };
+    let md = file.metadata()?;
+    if md.len() != m.len || mtime_of(&md) != m.mtime {
+        return Err(changed().into());
+    }
+    Ok(file)
+}
+
+/// `open_for_send`, read whole (small files).
+fn read_for_send(root: &Path, m: &FileMeta) -> Result<Vec<u8>> {
     use std::io::Read as _;
-    file.read_to_end(&mut data)?;
+    let mut data = Vec::with_capacity(m.len as usize);
+    open_for_send(root, m)?.take(m.len + 1).read_to_end(&mut data)?;
+    if data.len() as u64 != m.len {
+        return Err(Changed(m.path.clone()).into());
+    }
     Ok(data)
 }
 
-/// Read a file being sent, refusing symlinks swapped in after the walk
-/// (O_NOFOLLOW) and verifying it still matches the walked metadata.
-fn read_for_send(root: &Path, m: &FileMeta) -> Result<Vec<u8>> {
-    let path = root.join(&m.path);
-    let mut oo = std::fs::OpenOptions::new();
-    oo.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        oo.custom_flags(libc::O_NOFOLLOW);
-    }
-    let mut file = oo.open(&path).with_context(|| format!("open {}", m.path))?;
-    let md = file.metadata()?;
-    anyhow::ensure!(md.is_file() && md.len() == m.len, "file changed during sync: {}", m.path);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        anyhow::ensure!(md.mtime() == m.mtime, "file changed during sync: {}", m.path);
-    }
-    use std::io::Read as _;
-    let mut data = Vec::with_capacity(m.len as usize);
-    file.read_to_end(&mut data)?;
-    Ok(data)
+/// Modification time in whole seconds.
+fn mtime_of(md: &std::fs::Metadata) -> i64 {
+    filetime::FileTime::from_last_modification_time(md).unix_seconds()
+}
+
+fn hash_hex(h: blake2::Blake2b512) -> String {
+    use blake2::Digest;
+    h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[derive(Serialize, Deserialize)]
@@ -258,6 +335,160 @@ const MAX_FRAME: u32 = 512 * 1024 * 1024;
 
 /// Bound on silence mid-protocol (a completed frame resets it).
 const FRAME_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Frames, over whichever end of the connection this is.
+trait FrameIo {
+    async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>>;
+    async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()>;
+    async fn write_json<T: Serialize>(&mut self, tag: u8, v: &T) -> Result<()> {
+        self.write_frame(tag, &serde_json::to_vec(v)?).await
+    }
+}
+
+fn frame(tag: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    anyhow::ensure!(payload.len() <= MAX_FRAME as usize, "frame payload too large: {}", payload.len());
+    let mut v = Vec::with_capacity(5 + payload.len());
+    v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    v.push(tag);
+    v.extend_from_slice(payload);
+    Ok(v)
+}
+
+/// Send a file's content in parts, as deltas where `index` has something to
+/// match. `done(content, wire)` hears of each part. Returns the wire bytes.
+async fn send_file(
+    io: &mut impl FrameIo,
+    tag: u8,
+    mut file: std::fs::File,
+    base: &FileHdr,
+    index: Option<&rsync::Index>,
+    mut done: impl FnMut(u64, u64),
+) -> Result<u64> {
+    use blake2::Digest;
+    let mut hasher = blake2::Blake2b512::new();
+    let mut buf = vec![0u8; PART.min(base.len as usize)];
+    let (mut sent, mut wire) = (0u64, 0u64);
+    loop {
+        let want = (base.len - sent).min(PART as u64) as usize;
+        let n = rsync::read_full(&mut file, &mut buf[..want])?;
+        if n < want {
+            return Err(Changed(base.path.clone()).into());
+        }
+        let data = &buf[..n];
+        hasher.update(data);
+        sent += n as u64;
+        let last = sent == base.len;
+        let mut hdr = FileHdr { part_len: n as u64, ..base.clone() };
+        if last {
+            hdr.hash = Some(hash_hex(hasher.clone()));
+        }
+        let delta = index.map(|ix| (ix, rsync::delta_with(data, ix))).filter(|(_, d)| d.len() < n);
+        let payload = match &delta {
+            Some((ix, d)) => {
+                hdr.delta = true;
+                hdr.block_len = ix.block_len as u32;
+                pack_hdr(&hdr, d)?
+            }
+            None => pack_hdr(&hdr, data)?,
+        };
+        io.write_frame(tag, &payload).await?;
+        wire += payload.len() as u64;
+        done(n as u64, payload.len() as u64);
+        if last {
+            return Ok(wire);
+        }
+    }
+}
+
+/// A file being received: written beside its destination, which it replaces
+/// only once complete and verified. Dropped early, it leaves nothing.
+struct Incoming {
+    path: String,
+    dest: PathBuf,
+    tmp: PathBuf,
+    file: std::fs::File,
+    old: Option<std::fs::File>,
+    old_len: u64,
+    len: u64,
+    written: u64,
+    hasher: blake2::Blake2b512,
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.tmp);
+    }
+}
+
+/// Passes writes on, hashing them.
+struct Hashing<'a>(&'a mut std::fs::File, &'a mut blake2::Blake2b512);
+
+impl std::io::Write for Hashing<'_> {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        use blake2::Digest;
+        let n = self.0.write(b)?;
+        self.1.update(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl Incoming {
+    fn start(dest: PathBuf, hdr: &FileHdr) -> Result<Incoming> {
+        use blake2::Digest;
+        let tmp = tmp_path_for(&dest);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("create {}", tmp.display()))?;
+        let old = open_no_follow(&dest).ok();
+        let old_len = old.as_ref().and_then(|f| f.metadata().ok()).map_or(0, |m| m.len());
+        Ok(Incoming { path: hdr.path.clone(), dest, tmp, file, old, old_len, len: hdr.len, written: 0, hasher: blake2::Blake2b512::new() })
+    }
+
+    /// Take one part. True when it was the last and the file is in place,
+    /// with the mode it came with and `mtime`.
+    fn add(&mut self, hdr: &FileHdr, data: &[u8], mtime: filetime::FileTime) -> Result<bool> {
+        use std::io::Write as _;
+        anyhow::ensure!(hdr.path == self.path && hdr.len == self.len, "parts of {:?} and {:?} interleaved", self.path, hdr.path);
+        anyhow::ensure!(
+            hdr.part_len <= PART as u64 && self.written + hdr.part_len <= self.len && (hdr.part_len > 0 || self.len == 0),
+            "bad part of {:?}",
+            self.path
+        );
+        let mut out = Hashing(&mut self.file, &mut self.hasher);
+        if hdr.delta {
+            let old = self.old.as_mut().ok_or_else(|| anyhow::anyhow!("delta for {:?}, which has no old copy", self.path))?;
+            rsync::patch_into(old, self.old_len, data, hdr_block_len(hdr.block_len), hdr.part_len, &mut out)?;
+        } else {
+            anyhow::ensure!(data.len() as u64 == hdr.part_len, "short part of {:?}", self.path);
+            out.write_all(data).with_context(|| format!("write {}", self.tmp.display()))?;
+        }
+        self.written += hdr.part_len;
+        if self.written < self.len {
+            return Ok(false);
+        }
+        let got = hash_hex(self.hasher.clone());
+        anyhow::ensure!(hdr.hash.as_deref() == Some(got.as_str()), "{:?} arrived damaged (checksum mismatch)", self.path);
+        finish_file(&self.file, &self.tmp, &self.dest, hdr.mode, mtime)?;
+        Ok(true)
+    }
+}
+
+/// Give a staged file its mode (masked to 0777) and mtime, then its name.
+fn finish_file(f: &std::fs::File, tmp: &Path, dest: &Path, #[allow(unused)] mode: u32, mtime: filetime::FileTime) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
+    }
+    filetime::set_file_handle_times(f, None, Some(mtime))?;
+    std::fs::rename(tmp, dest).with_context(|| format!("replace {}", dest.display()))?;
+    Ok(())
+}
 
 fn pack_hdr<T: Serialize>(hdr: &T, data: &[u8]) -> Result<Vec<u8>> {
     let j = serde_json::to_vec(hdr)?;
@@ -297,7 +528,14 @@ impl ChannelIo {
         }
     }
 
-    pub async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+    /// Tail of the agent's stderr, for error messages.
+    pub fn stderr_tail(&self) -> String {
+        String::from_utf8_lossy(&self.stderr_tail).trim().to_string()
+    }
+}
+
+impl FrameIo for ChannelIo {
+    async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         loop {
             if self.buf.len() >= 5 {
                 let len =
@@ -337,27 +575,12 @@ impl ChannelIo {
         }
     }
 
-    pub async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
-        anyhow::ensure!(
-            payload.len() <= u32::MAX as usize,
-            "frame payload too large: {}",
-            payload.len()
-        );
-        let mut v = Vec::with_capacity(5 + payload.len());
-        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        v.push(tag);
-        v.extend_from_slice(payload);
-        self.ch.data_bytes(v).await?;
+    async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
+        // A remote that stopped reading must not hang us forever.
+        tokio::time::timeout(FRAME_IDLE_TIMEOUT, self.ch.data_bytes(frame(tag, payload)?))
+            .await
+            .map_err(|_| anyhow::anyhow!("agent idle: it stopped reading"))??;
         Ok(())
-    }
-
-    /// Tail of the agent's stderr, for error messages.
-    pub fn stderr_tail(&self) -> String {
-        String::from_utf8_lossy(&self.stderr_tail).trim().to_string()
-    }
-
-    pub async fn write_json<T: Serialize>(&mut self, tag: u8, v: &T) -> Result<()> {
-        self.write_frame(tag, &serde_json::to_vec(v)?).await
     }
 }
 
@@ -367,7 +590,7 @@ struct StdIo {
     w: tokio::io::Stdout,
 }
 
-impl StdIo {
+impl FrameIo for StdIo {
     async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         use tokio::io::AsyncReadExt;
         let mut lenb = [0u8; 4];
@@ -387,36 +610,15 @@ impl StdIo {
 
     async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
         use tokio::io::AsyncWriteExt;
-        anyhow::ensure!(
-            payload.len() <= u32::MAX as usize,
-            "frame payload too large: {}",
-            payload.len()
-        );
-        let mut v = Vec::with_capacity(5 + payload.len());
-        v.extend_from_slice(&(payload.len() as u32).to_le_bytes());
-        v.push(tag);
-        v.extend_from_slice(payload);
-        self.w.write_all(&v).await?;
+        self.w.write_all(&frame(tag, payload)?).await?;
         self.w.flush().await?;
         Ok(())
-    }
-
-    async fn write_json<T: Serialize>(&mut self, tag: u8, v: &T) -> Result<()> {
-        self.write_frame(tag, &serde_json::to_vec(v)?).await
     }
 }
 
 // ---------------------------------------------------------------------------
 // tree walking (shared semantics on both sides)
 // ---------------------------------------------------------------------------
-
-/// Root-anchored directory exclusion ("target" matches "target" and
-/// "target/x" but not "src/target").
-pub fn excluded(rel: &str, excludes: &[String]) -> bool {
-    excludes
-        .iter()
-        .any(|e| rel == e || rel.starts_with(&format!("{e}/")))
-}
 
 /// A signature for `file_len` bytes has ceil(len/block_len) records of 32
 /// bytes; anything larger is a hostile/corrupt peer inflating memory.
@@ -442,67 +644,90 @@ fn entry_mode(md: &std::fs::Metadata, #[allow(unused)] is_dir: bool) -> u32 {
     }
 }
 
-/// Recursively list `root` (excluding `excludes`), sorted by path.
-/// A missing root yields an empty list.
-pub fn walk(root: &Path, excludes: &[String]) -> Result<Vec<FileMeta>> {
+/// Recursively list `root` (without what `filter` leaves out), sorted by
+/// path. A missing root yields an empty list.
+pub fn walk(root: &Path, filter: &Filter) -> Result<Vec<FileMeta>> {
     let mut out = Vec::new();
     if root.is_dir() {
-        walk_into(root, PathBuf::new().as_path(), excludes, &mut out)?;
+        walk_into(root, "", filter, &mut out)?;
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(out)
 }
 
-fn walk_into(root: &Path, rel: &Path, excludes: &[String], out: &mut Vec<FileMeta>) -> Result<()> {
-    for entry in std::fs::read_dir(root.join(rel))? {
-        let entry = entry?;
-        let child_rel = rel.join(entry.file_name());
-        let rel_str = child_rel.to_string_lossy().replace('\\', "/");
-        if excluded(&rel_str, excludes) {
+fn walk_into(root: &Path, rel: &str, filter: &Filter, out: &mut Vec<FileMeta>) -> Result<()> {
+    let dir = root.join(rel);
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        // Gone since it was listed.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !rel.is_empty() => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("cannot list {} (exclude it if the build doesn't need it)", dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot list {}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            eprintln!("cargo-remote: warning: skipping {} (its name is not UTF-8)", display_safe(&entry.path().to_string_lossy()));
+            continue;
+        };
+        let path = if rel.is_empty() { name.to_string() } else { format!("{rel}/{name}") };
+        if filter.excluded(&path) {
             continue;
         }
-        let md = entry.metadata()?; // DirEntry::metadata does not follow symlinks
+        let md = match entry.metadata() { // does not follow symlinks
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("cannot read {path}")),
+        };
         let ft = md.file_type();
-        let mtime = md
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let meta = |len, mode, kind, link| FileMeta { path: path.clone(), len, mtime: mtime_of(&md), mode, kind, link };
         if ft.is_dir() {
-            out.push(FileMeta {
-                path: rel_str.clone(),
-                len: 0,
-                mtime,
-                mode: entry_mode(&md, true),
-                kind: KIND_DIR,
-                link: None,
-            });
-            walk_into(root, &child_rel, excludes, out)?;
+            out.push(meta(0, entry_mode(&md, true), KIND_DIR, None));
+            walk_into(root, &path, filter, out)?;
         } else if ft.is_symlink() {
-            let target = std::fs::read_link(root.join(&child_rel))
-                .map(|t| t.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            out.push(FileMeta {
-                path: rel_str,
-                len: 0,
-                mtime,
-                mode: 0o777,
-                kind: KIND_LINK,
-                link: Some(target),
-            });
+            let target = std::fs::read_link(entry.path()).map(|t| t.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(meta(0, 0o777, KIND_LINK, Some(target)));
         } else if ft.is_file() {
-            out.push(FileMeta {
-                path: rel_str,
-                len: md.len(),
-                mtime,
-                mode: entry_mode(&md, false),
-                kind: KIND_FILE,
-                link: None,
-            });
+            out.push(meta(md.len(), entry_mode(&md, false), KIND_FILE, None));
         }
+        // Sockets, pipes and devices have nothing to sync.
     }
     Ok(())
+}
+
+/// Whether the symlink at `path` stays inside the synced root: relative,
+/// and never climbing above it.
+fn link_stays_inside(path: &str, target: &str) -> bool {
+    use std::path::Component;
+    let mut depth = path.matches('/').count() as i64;
+    !target.is_empty()
+        && Path::new(target).components().all(|c| {
+            match c {
+                Component::Normal(_) => depth += 1,
+                Component::ParentDir => depth -= 1,
+                Component::CurDir => {}
+                _ => return false,
+            }
+            depth >= 0
+        })
+}
+
+/// The project's files to send, without links that would point somewhere
+/// else on the server.
+pub fn local_files(root: &Path, filter: &Filter) -> Result<Vec<FileMeta>> {
+    let mut all = walk(root, filter)?;
+    all.retain(|m| {
+        let ok = m.kind != KIND_LINK || link_stays_inside(&m.path, m.link.as_deref().unwrap_or(""));
+        if !ok {
+            eprintln!(
+                "cargo-remote: warning: skipping symlink {} -> {} (it points outside the project)",
+                display_safe(&m.path),
+                display_safe(m.link.as_deref().unwrap_or(""))
+            );
+        }
+        ok
+    });
+    Ok(all)
 }
 
 fn same_entry(l: &FileMeta, r: &FileMeta) -> bool {
@@ -510,7 +735,8 @@ fn same_entry(l: &FileMeta, r: &FileMeta) -> bool {
         return false;
     }
     match l.kind {
-        KIND_FILE => l.len == r.len && l.mtime == r.mtime,
+        // The executable bit matters (scripts a build runs); umasks don't.
+        KIND_FILE => l.len == r.len && l.mtime == r.mtime && (l.mode ^ r.mode) & 0o100 == 0,
         KIND_LINK => l.link == r.link,
         _ => true, // dirs: existence is enough
     }
@@ -586,20 +812,50 @@ impl Agent {
         &mut self,
         local_root: &Path,
         remote_root: &str,
-        excludes: &[String],
-        delete: bool,
+        filter: &Filter,
+        progress: &mut Progress,
+    ) -> Result<SyncStats> {
+        let res = self.sync_steps(local_root, remote_root, filter, progress).await;
+        self.explained(res).await
+    }
+
+    /// When the agent gave up, its own last word says more than the write
+    /// that failed because of it ("disk full", not "channel closed").
+    async fn explained<T>(&mut self, res: Result<T>) -> Result<T> {
+        let Err(e) = res else { return res };
+        if e.is::<Changed>() || e.to_string().starts_with("remote agent error") {
+            return Err(e);
+        }
+        let last_word = async {
+            while let Ok(Some((t, payload))) = self.io.read_frame().await {
+                if t == tag::ERROR {
+                    return serde_json::from_slice::<ErrMsg>(&payload).ok().map(|m| m.message);
+                }
+            }
+            None
+        };
+        match tokio::time::timeout(std::time::Duration::from_secs(3), last_word).await {
+            Ok(Some(m)) => bail!("remote agent error: {}", display_safe(&m)),
+            _ => Err(e),
+        }
+    }
+
+    async fn sync_steps(
+        &mut self,
+        local_root: &Path,
+        remote_root: &str,
+        filter: &Filter,
         progress: &mut Progress,
     ) -> Result<SyncStats> {
         progress.status("scanning local files...");
-        let local = walk(local_root, excludes)?;
+        let local = local_files(local_root, filter)?;
         progress.status("fetching remote file list...");
         self.io
             .write_json(
                 tag::SYNC_REQ,
                 &SyncReq {
                     root: remote_root.to_string(),
-                    delete,
-                    excludes: excludes.to_vec(),
+                    filter: filter.clone(),
                 },
             )
             .await?;
@@ -644,24 +900,17 @@ impl Agent {
                 }
             }
         }
-        let mut deletes: Vec<&FileMeta> = Vec::new();
-        if delete {
-            for r in &list.entries {
-                if !local_map.contains_key(r.path.as_str()) {
-                    deletes.push(r);
-                }
-            }
-            // Deepest paths first, directories last so they can be removed.
-            deletes.sort_by(|a, b| {
-                b.path
-                    .matches('/')
-                    .count()
-                    .cmp(&a.path.matches('/').count())
-                    .then(b.path.cmp(&a.path))
-            });
-        }
+        let mut deletes: Vec<&FileMeta> =
+            list.entries.iter().filter(|r| !local_map.contains_key(r.path.as_str())).collect();
+        // Deepest first, so directories are empty by their turn.
+        deletes.sort_by_key(|m| std::cmp::Reverse(m.path.matches('/').count()));
 
-        // Execute the plan.
+        // Execute the plan. Deletions come first: a directory that became a
+        // file has to be out of its way, and a full disk gets its room back.
+        if !deletes.is_empty() {
+            let paths = deletes.iter().map(|m| m.path.clone()).collect();
+            self.io.write_json(tag::DELETE, &Paths { paths }).await?;
+        }
         if !mkdirs.is_empty() {
             self.io
                 .write_json(tag::MKDIR, &Paths { paths: mkdirs })
@@ -680,7 +929,7 @@ impl Agent {
         // bound-checked against the remote file's listed length so a
         // hostile agent cannot inflate memory.
         let sig_total = sig_wanted.len() + verify_paths.len();
-        let mut sigs: std::collections::HashMap<String, (u32, Vec<rsync::BlockSig>)> =
+        let mut sigs: std::collections::HashMap<String, rsync::Index> =
             std::collections::HashMap::new();
         for (i, p) in sig_wanted.iter().enumerate() {
             progress.status(&format!(
@@ -693,10 +942,8 @@ impl Agent {
             if !data.is_empty() {
                 let listed = remote_map.get(p.as_str()).map(|m| m.len).unwrap_or(0);
                 check_sig_size(listed, hdr_block_len(hdr.block_len), data.len())?;
-                sigs.insert(
-                    hdr.path,
-                    (hdr.block_len, rsync::sig_from_bytes(data)?),
-                );
+                let index = rsync::Index::new(rsync::sig_from_bytes(data)?, hdr_block_len(hdr.block_len));
+                sigs.insert(hdr.path, index);
             }
         }
         // Content-verify the matched-in-metadata small files; a mismatch
@@ -746,51 +993,20 @@ impl Agent {
                 mtime: m.mtime,
                 kind: m.kind,
                 link: m.link.clone(),
-                delta: false,
-                block_len: 0,
                 exists: true,
                 len: m.len,
+                ..Default::default()
             };
             if m.kind != KIND_FILE {
-                self.io
-                    .write_frame(tag::PUT, &pack_hdr(&hdr, &[])?)
-                    .await?;
+                self.io.write_frame(tag::PUT, &pack_hdr(&hdr, &[])?).await?;
                 continue;
             }
-            let data = read_for_send(local_root, m)?;
+            let file = open_for_send(local_root, m)?;
             stats.files += 1;
-            stats.full_bytes += data.len() as u64;
-            let payload = match sigs.get(&m.path) {
-                Some((bl, sig)) => {
-                    let d = rsync::delta(&data, sig, *bl as usize);
-                    if d.len() < data.len() {
-                        let hdr = FileHdr {
-                            delta: true,
-                            block_len: *bl,
-                            ..hdr
-                        };
-                        pack_hdr(&hdr, &d)?
-                    } else {
-                        pack_hdr(&hdr, &data)?
-                    }
-                }
-                None => pack_hdr(&hdr, &data)?,
-            };
-            stats.sent_bytes += payload.len() as u64;
-            self.io.write_frame(tag::PUT, &payload).await?;
-            progress.advance(data.len() as u64, payload.len() as u64);
+            stats.full_bytes += m.len;
+            stats.sent_bytes +=
+                send_file(&mut self.io, tag::PUT, file, &hdr, sigs.get(&m.path), |raw, wire| progress.advance(raw, wire)).await?;
             progress.inc_file();
-        }
-
-        if !deletes.is_empty() {
-            self.io
-                .write_json(
-                    tag::DELETE,
-                    &Paths {
-                        paths: deletes.iter().map(|m| m.path.clone()).collect(),
-                    },
-                )
-                .await?;
         }
         self.io.write_frame(tag::PLAN_DONE, &[]).await?;
         let (_, payload) = self.expect(tag::DONE).await?;
@@ -804,6 +1020,17 @@ impl Agent {
     /// live status to `progress`.
     /// Returns the basenames written.
     pub async fn fetch(
+        &mut self,
+        remote_root: &str,
+        rel_paths: &[String],
+        dest_dir: &Path,
+        progress: &mut Progress,
+    ) -> Result<Vec<String>> {
+        let res = self.fetch_steps(remote_root, rel_paths, dest_dir, progress).await;
+        self.explained(res).await
+    }
+
+    async fn fetch_steps(
         &mut self,
         remote_root: &str,
         rel_paths: &[String],
@@ -826,14 +1053,7 @@ impl Agent {
                 i + 1,
                 rel_paths.len()
             ));
-            let local = dest_dir.join(basename(rel));
-            let (sig, bl) = match std::fs::read(&local) {
-                Ok(old) if !old.is_empty() => {
-                    let bl = rsync::block_len_for(old.len() as u64);
-                    (rsync::sig_to_bytes(&rsync::signature(&old, bl)), bl)
-                }
-                _ => (Vec::new(), rsync::BLOCK_LEN),
-            };
+            let (sig, bl) = signature_for(&dest_dir.join(checked_basename(rel)?));
             let hdr = SigHdr {
                 path: rel.clone(),
                 block_len: bl as u32,
@@ -846,34 +1066,32 @@ impl Agent {
 
         let mut written = Vec::new();
         for rel in rel_paths {
-            let (_, payload) = self.expect(tag::FETCHED).await?;
-            progress.add_wire(payload.len() as u64);
-            progress.inc_file();
-            let (hdr, data): (FileHdr, _) = unpack_hdr(&payload)?;
-            anyhow::ensure!(
-                hdr.path == *rel,
-                "agent answered fetch for {:?} instead of {rel:?}",
-                hdr.path
-            );
-            if !hdr.exists {
-                eprintln!(
-                    "cargo-remote: {} vanished on remote, skipped",
-                    display_safe(rel)
-                );
-                continue;
-            }
             let name = checked_basename(rel)?;
             let dest = dest_dir.join(name);
-            let content = if hdr.delta {
-                let old = std::fs::read(&dest).unwrap_or_default();
-                let expected = usize::try_from(hdr.len)
-                    .map_err(|_| anyhow::anyhow!("file too large for this platform"))?;
-                rsync::patch(&old, data, hdr_block_len(hdr.block_len), expected)?
-            } else {
-                data.to_vec()
-            };
-            write_file_atomic(&dest, &content, hdr.mode, hdr.mtime)?;
-            written.push(name.to_string());
+            let mut incoming: Option<Incoming> = None;
+            loop {
+                let (_, payload) = self.expect(tag::FETCHED).await?;
+                progress.add_wire(payload.len() as u64);
+                let (hdr, data): (FileHdr, _) = unpack_hdr(&payload)?;
+                anyhow::ensure!(
+                    hdr.path == *rel,
+                    "agent answered fetch for {:?} instead of {rel:?}",
+                    hdr.path
+                );
+                if !hdr.exists {
+                    eprintln!("cargo-remote: {} vanished on remote, skipped", display_safe(rel));
+                    break;
+                }
+                let file = match &mut incoming {
+                    Some(f) => f,
+                    None => incoming.insert(Incoming::start(dest.clone(), &hdr)?),
+                };
+                if file.add(&hdr, data, not_future(hdr.mtime))? {
+                    written.push(name.to_string());
+                    break;
+                }
+            }
+            progress.inc_file();
         }
         let (_, payload) = self.expect(tag::DONE).await?;
         let _: Done = serde_json::from_slice(&payload)?;
@@ -964,56 +1182,119 @@ fn tmp_path_for(dest: &Path) -> PathBuf {
     ))
 }
 
-/// Write `content` to `dest` atomically, then apply mode (masked to 0777)
-/// and mtime (clamped to the past). The temp file is created with O_EXCL
-/// and cleaned up on failure.
-fn write_file_atomic(dest: &Path, content: &[u8], mode: u32, mtime: i64) -> Result<()> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
+/// A mtime from the other machine, never in the future here.
+fn not_future(mtime: i64) -> filetime::FileTime {
+    let now = filetime::FileTime::now();
+    filetime::FileTime::from_unix_time(mtime.clamp(0, now.unix_seconds()), 0)
+}
+
+/// The signature of the file at `path` and its block size; empty when there
+/// is nothing to make a delta from.
+fn signature_for(path: &Path) -> (Vec<u8>, usize) {
+    let sig = || -> std::io::Result<(Vec<u8>, usize)> {
+        let mut f = open_no_follow(path)?;
+        let bl = rsync::block_len_for(f.metadata()?.len());
+        Ok((rsync::sig_to_bytes(&rsync::signature_of(&mut f, bl)?), bl))
+    };
+    sig().unwrap_or((Vec::new(), rsync::BLOCK_LEN))
+}
+
+/// When files arrived, by this machine's clock.
+///
+/// cargo rebuilds what is newer than its last build, so a synced file must
+/// be dated by the clock that dates the builds: with the sender's mtime, a
+/// laptop running a few seconds slow (or a file restored with an old date)
+/// would silently get a stale binary. The sender's mtime is kept here, to
+/// tell next time whether the file changed.
+#[derive(Serialize, Deserialize, Default)]
+struct Arrivals {
+    /// path -> (sender's mtime, our mtime: seconds, nanoseconds)
+    files: std::collections::HashMap<String, (i64, i64, u32)>,
+}
+
+impl Arrivals {
+    /// Beside the project directory, not in it.
+    fn path_for(root: &Path) -> Option<PathBuf> {
+        Some(root.parent()?.join(".cargo-remote/arrivals").join(format!("{}.json", root.file_name()?.to_str()?)))
     }
-    let tmp = tmp_path_for(dest);
-    let res = (|| -> Result<()> {
-        use std::io::Write as _;
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("create {}", tmp.display()))?;
-        f.write_all(content)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))?;
-        }
-        let now = filetime::FileTime::now();
-        let clamped = mtime.clamp(0, now.unix_seconds());
-        filetime::set_file_handle_times(&f, None, Some(filetime::FileTime::from_unix_time(clamped, 0)))?;
-        drop(f);
-        std::fs::rename(&tmp, dest)?;
+
+    fn load(root: &Path) -> Arrivals {
+        Self::path_for(root).and_then(|p| std::fs::read(p).ok()).and_then(|d| serde_json::from_slice(&d).ok()).unwrap_or_default()
+    }
+
+    fn save(&self, root: &Path) -> Result<()> {
+        let Some(path) = Self::path_for(root) else { return Ok(()) };
+        std::fs::create_dir_all(path.parent().expect("joined above"))?;
+        let tmp = tmp_path_for(&path);
+        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        std::fs::rename(&tmp, &path)?;
         Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
     }
-    res
+
+    /// Give the entries of `root` their senders' mtimes, where untouched
+    /// since they arrived.
+    fn restore(&mut self, root: &Path, entries: &mut [FileMeta]) {
+        let mut kept = std::collections::HashMap::new();
+        for m in entries.iter_mut().filter(|m| m.kind == KIND_FILE) {
+            if let Some(a) = self.files.remove(&m.path)
+                && let Ok(md) = std::fs::symlink_metadata(root.join(&m.path))
+            {
+                let t = filetime::FileTime::from_last_modification_time(&md);
+                if (t.unix_seconds(), t.nanoseconds()) == (a.1, a.2) {
+                    m.mtime = a.0;
+                    kept.insert(m.path.clone(), a);
+                }
+            }
+        }
+        self.files = kept;
+    }
+}
+
+/// Make the directories above `rel` real ones: a file or symlink left where
+/// one belongs (the project changed) is removed, never followed.
+fn real_parents(root: &Path, rel: &str) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    std::fs::create_dir_all(&dir)?;
+    let parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty() && *c != ".").collect();
+    for part in parts.iter().take(parts.len().saturating_sub(1)) {
+        dir.push(part);
+        real_dir(&dir)?;
+    }
+    Ok(())
+}
+
+fn real_dir(dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(m) if m.is_dir() => return Ok(()),
+        Ok(_) => std::fs::remove_file(dir)?,
+        Err(_) => {}
+    }
+    std::fs::create_dir(dir).with_context(|| format!("create {}", dir.display()))
 }
 
 async fn serve_sync(io: &mut StdIo, req: SyncReq) -> Result<()> {
     let root = expand_tilde(&req.root);
-    let entries = walk(&root, &req.excludes)?;
+    let mut entries = walk(&root, &req.filter)?;
+    let mut arrivals = Arrivals::load(&root);
+    arrivals.restore(&root, &mut entries);
     io.write_json(tag::LIST, &List { entries }).await?;
 
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let mut incoming: Option<Incoming> = None;
     loop {
         let Some((t, payload)) = io.read_frame().await? else {
+            // What did arrive needn't be sent again.
+            let _ = arrivals.save(&root);
             bail!("client disconnected mid-sync");
         };
         match t {
             tag::MKDIR => {
                 let p: Paths = serde_json::from_slice(&payload)?;
                 for d in &p.paths {
-                    std::fs::create_dir_all(resolve_under(&root, d)?)?;
+                    let dir = resolve_under(&root, d)?;
+                    real_parents(&root, d)?;
+                    real_dir(&dir)?;
                 }
             }
             tag::DELETE => {
@@ -1036,13 +1317,7 @@ async fn serve_sync(io: &mut StdIo, req: SyncReq) -> Result<()> {
                 let r: SigReq = serde_json::from_slice(&payload)?;
                 for rel in &r.paths {
                     let path = resolve_under(&root, rel)?;
-                    let (sig, bl) = match read_no_follow(&path) {
-                        Ok(data) if !data.is_empty() => {
-                            let bl = rsync::block_len_for(data.len() as u64);
-                            (rsync::sig_to_bytes(&rsync::signature(&data, bl)), bl)
-                        }
-                        _ => (Vec::new(), rsync::BLOCK_LEN),
-                    };
+                    let (sig, bl) = signature_for(&path);
                     let hdr = SigHdr {
                         path: rel.clone(),
                         block_len: bl as u32,
@@ -1052,38 +1327,59 @@ async fn serve_sync(io: &mut StdIo, req: SyncReq) -> Result<()> {
             }
             tag::PUT => {
                 let (hdr, data): (FileHdr, _) = unpack_hdr(&payload)?;
-                apply_put(&root, &hdr, data)?;
+                bytes += data.len() as u64;
                 if hdr.kind == KIND_FILE {
-                    files += 1;
-                    bytes += data.len() as u64;
+                    let now = filetime::FileTime::now();
+                    if put_file(&root, &mut incoming, &hdr, data, now)? {
+                        arrivals.files.insert(hdr.path, (hdr.mtime, now.unix_seconds(), now.nanoseconds()));
+                        files += 1;
+                    }
+                } else {
+                    apply_put(&root, &hdr)?;
                 }
             }
             tag::PLAN_DONE => break,
             _ => bail!("unexpected tag {t} during sync"),
         }
     }
+    anyhow::ensure!(incoming.is_none(), "sync ended in the middle of a file");
+    arrivals.save(&root)?;
     io.write_json(tag::DONE, &Done { files, bytes }).await?;
     Ok(())
 }
 
-fn apply_put(root: &Path, hdr: &FileHdr, data: &[u8]) -> Result<()> {
-    let dest = resolve_under(root, &hdr.path)?;
-    match hdr.kind {
-        KIND_DIR => {
-            std::fs::create_dir_all(&dest)?;
+/// Take one part of a file. True when the file is complete and in place.
+fn put_file(root: &Path, incoming: &mut Option<Incoming>, hdr: &FileHdr, data: &[u8], mtime: filetime::FileTime) -> Result<bool> {
+    let file = match incoming {
+        Some(f) => f,
+        None => {
+            let dest = resolve_under(root, &hdr.path)?;
+            real_parents(root, &hdr.path)?;
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+                // Emptied by the deletions; anything left was excluded.
+                std::fs::remove_dir(&dest).with_context(|| format!("{} is a file now, but a directory with excluded files on the server", hdr.path))?;
+            }
+            incoming.insert(Incoming::start(dest, hdr)?)
         }
+    };
+    let done = file.add(hdr, data, mtime)?;
+    if done {
+        *incoming = None;
+    }
+    Ok(done)
+}
+
+/// Make a directory or a symlink.
+fn apply_put(root: &Path, hdr: &FileHdr) -> Result<()> {
+    let dest = resolve_under(root, &hdr.path)?;
+    real_parents(root, &hdr.path)?;
+    match hdr.kind {
+        KIND_DIR => real_dir(&dest)?,
         KIND_LINK => {
             let target = hdr.link.clone().unwrap_or_default();
-            // Symlink targets obey the same confinement rule as paths:
-            // relative, no `..`, no absolute components.
-            {
-                use std::path::Component;
-                for comp in Path::new(&target).components() {
-                    anyhow::ensure!(
-                        matches!(comp, Component::Normal(_) | Component::CurDir),
-                        "symlink target {target:?} escapes the sync root"
-                    );
-                }
+            anyhow::ensure!(link_stays_inside(&hdr.path, &target), "symlink target {target:?} escapes the sync root");
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+                std::fs::remove_dir(&dest).with_context(|| format!("{} is a symlink now, but a directory with excluded files on the server", hdr.path))?;
             }
             let _ = std::fs::remove_file(&dest);
             #[cfg(unix)]
@@ -1091,17 +1387,7 @@ fn apply_put(root: &Path, hdr: &FileHdr, data: &[u8]) -> Result<()> {
             #[cfg(not(unix))]
             bail!("symlinks are only supported on unix remotes");
         }
-        _ => {
-            let content = if hdr.delta {
-                let old = std::fs::read(&dest).unwrap_or_default();
-                let expected = usize::try_from(hdr.len)
-                    .map_err(|_| anyhow::anyhow!("file too large for this platform"))?;
-                rsync::patch(&old, data, hdr_block_len(hdr.block_len), expected)?
-            } else {
-                data.to_vec()
-            };
-            write_file_atomic(&dest, &content, hdr.mode, hdr.mtime)?;
-        }
+        k => bail!("unexpected entry kind {k}"),
     }
     Ok(())
 }
@@ -1110,7 +1396,7 @@ async fn serve_fetch(io: &mut StdIo, req: FetchReq) -> Result<()> {
     let root = expand_tilde(&req.root);
 
     // Read one signature per requested path.
-    let mut sigs: std::collections::HashMap<String, (u32, Vec<rsync::BlockSig>)> =
+    let mut sigs: std::collections::HashMap<String, rsync::Index> =
         std::collections::HashMap::new();
     for _ in 0..req.paths.len() {
         let Some((t, payload)) = io.read_frame().await? else {
@@ -1119,7 +1405,8 @@ async fn serve_fetch(io: &mut StdIo, req: FetchReq) -> Result<()> {
         anyhow::ensure!(t == tag::FETCH_SIG, "expected FETCH_SIG, got {t}");
         let (hdr, data): (SigHdr, _) = unpack_hdr(&payload)?;
         if !data.is_empty() {
-            sigs.insert(hdr.path, (hdr.block_len, rsync::sig_from_bytes(data)?));
+            let index = rsync::Index::new(rsync::sig_from_bytes(data)?, hdr_block_len(hdr.block_len));
+            sigs.insert(hdr.path, index);
         }
     }
 
@@ -1127,7 +1414,7 @@ async fn serve_fetch(io: &mut StdIo, req: FetchReq) -> Result<()> {
     let mut bytes = 0u64;
     for rel in &req.paths {
         let path = resolve_under(&root, rel)?;
-        match read_no_follow(&path) {
+        match open_no_follow(&path) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let hdr = FileHdr {
                     path: rel.clone(),
@@ -1137,41 +1424,19 @@ async fn serve_fetch(io: &mut StdIo, req: FetchReq) -> Result<()> {
                 io.write_frame(tag::FETCHED, &pack_hdr(&hdr, &[])?).await?;
             }
             Err(e) => return Err(e.into()),
-            Ok(data) => {
-                let md = std::fs::symlink_metadata(&path)?;
-                let mtime = md
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                let mut hdr = FileHdr {
+            Ok(file) => {
+                let md = file.metadata()?;
+                let hdr = FileHdr {
                     path: rel.clone(),
                     mode: entry_mode(&md, false),
-                    mtime,
+                    mtime: mtime_of(&md),
                     kind: KIND_FILE,
-                    link: None,
-                    delta: false,
-                    block_len: 0,
                     exists: true,
-                    len: data.len() as u64,
+                    len: md.len(),
+                    ..Default::default()
                 };
-                let payload = match sigs.get(rel) {
-                    Some((bl, sig)) => {
-                        let d = rsync::delta(&data, sig, *bl as usize);
-                        if d.len() < data.len() {
-                            hdr.delta = true;
-                            hdr.block_len = *bl;
-                            pack_hdr(&hdr, &d)?
-                        } else {
-                            pack_hdr(&hdr, &data)?
-                        }
-                    }
-                    None => pack_hdr(&hdr, &data)?,
-                };
-                bytes += payload.len() as u64;
+                bytes += send_file(io, tag::FETCHED, file, &hdr, sigs.get(rel), |_, _| {}).await?;
                 files += 1;
-                io.write_frame(tag::FETCHED, &payload).await?;
             }
         }
     }
@@ -1199,16 +1464,6 @@ mod tests {
     }
 
     #[test]
-    fn excludes_are_root_anchored() {
-        let ex = vec!["target".to_string(), ".git".to_string()];
-        assert!(excluded("target", &ex));
-        assert!(excluded("target/foo.rs", &ex));
-        assert!(excluded(".git", &ex));
-        assert!(!excluded("src/target", &ex));
-        assert!(!excluded("src/main.rs", &ex));
-    }
-
-    #[test]
     fn walk_lists_files_dirs_and_links() {
         let dir = std::env::temp_dir().join(format!("cargo-remote-walk-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1220,7 +1475,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink("src/main.rs", dir.join("link.rs")).unwrap();
 
-        let entries = walk(&dir, &["target".to_string()]).unwrap();
+        let entries = walk(&dir, &Filter::new(&["target".to_string()], &[]).unwrap()).unwrap();
         let paths: Vec<&str> = entries.iter().map(|m| m.path.as_str()).collect();
         assert!(paths.contains(&"src"));
         assert!(paths.contains(&"src/main.rs"));
@@ -1248,6 +1503,7 @@ mod tests {
             block_len: 4096,
             exists: true,
             len: 13,
+            ..Default::default()
         };
         let payload = pack_hdr(&hdr, b"payload-bytes").unwrap();
         let (got, data): (FileHdr, _) = unpack_hdr(&payload).unwrap();
@@ -1336,46 +1592,165 @@ mod tests {
         assert!(s.contains("hi"));
     }
 
-    #[test]
-    fn write_file_atomic_uses_random_tmp_and_masks_mode() {
-        let dir = std::env::temp_dir().join(format!("cr-wfa-{}", std::process::id()));
+    fn hash_of(data: &[u8]) -> String {
+        use blake2::Digest;
+        let mut h = blake2::Blake2b512::new();
+        h.update(data);
+        hash_hex(h)
+    }
+
+    fn whole(path: &str, data: &[u8], mode: u32) -> FileHdr {
+        FileHdr { path: path.into(), mode, kind: KIND_FILE, exists: true, len: data.len() as u64, part_len: data.len() as u64, hash: Some(hash_of(data)), ..Default::default() }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let dest = dir.join("out.bin");
+        dir
+    }
 
-        write_file_atomic(&dest, b"hello", 0o6755, i64::MAX).unwrap();
-        let md = std::fs::metadata(&dest).unwrap();
+    #[test]
+    fn incoming_file_is_masked_checked_and_leaves_nothing_behind() {
+        let dir = scratch("in");
+        let now = filetime::FileTime::now();
+        let mut inc = None;
+        assert!(put_file(&dir, &mut inc, &whole("out.bin", b"hello", 0o6755), b"hello", not_future(i64::MAX)).unwrap());
+        let md = std::fs::metadata(dir.join("out.bin")).unwrap();
+        assert!(mtime_of(&md) <= filetime::FileTime::now().unix_seconds(), "future mtime clamped");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            // setuid/setgid/sticky masked off
-            assert_eq!(md.permissions().mode() & 0o7777, 0o755);
-            // future mtime clamped to <= now
-            use std::os::unix::fs::MetadataExt;
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_secs() as i64;
-            assert!(md.mtime() <= now, "mtime {} not clamped", md.mtime());
+            assert_eq!(md.permissions().mode() & 0o7777, 0o755, "setuid masked off");
         }
-        assert_eq!(std::fs::read(&dest).unwrap(), b"hello");
-        // No stale staging files left.
-        let staged: Vec<_> = std::fs::read_dir(&dir)
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .map(|e| e.file_name())
-            .filter(|n| n.to_string_lossy().contains(".tmp-"))
-            .collect();
-        assert!(staged.is_empty(), "stale tmp files: {staged:?}");
+        // A damaged file never replaces the good one.
+        let mut bad = whole("out.bin", b"world", 0o644);
+        bad.hash = Some(hash_of(b"other"));
+        assert!(put_file(&dir, &mut inc, &bad, b"world", now).is_err());
+        drop(inc);
+        assert_eq!(std::fs::read(dir.join("out.bin")).unwrap(), b"hello");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "stale staging file");
+        // More than announced is refused.
+        let mut inc = None;
+        assert!(put_file(&dir, &mut inc, &FileHdr { part_len: 6, ..whole("x", b"12345", 0o644) }, b"123456", now).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn files_directories_and_links_can_trade_places() {
+        let dir = scratch("swap");
+        let root = dir.join("root");
+        let outside = dir.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join("was_dir")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("was_link")).unwrap();
+        std::fs::write(root.join("was_file"), "x").unwrap();
+        let now = filetime::FileTime::now();
+        for p in ["was_dir", "was_link/a", "was_file/b/c"] {
+            assert!(put_file(&root, &mut None, &whole(p, b"new", 0o644), b"new", now).unwrap(), "{p}");
+            assert_eq!(std::fs::read(root.join(p)).unwrap(), b"new");
+        }
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0, "wrote through a symlink");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn write_file_atomic_tmp_names_are_unique() {
-        let a = tmp_path_for(Path::new("/d/f"));
-        let b = tmp_path_for(Path::new("/d/f"));
-        assert_ne!(a, b);
-        assert!(a != Path::new("/d/f").with_extension("cargo-remote-part"));
+    fn links_may_climb_but_not_leave() {
+        for (path, to) in [("a/b/l", "../../x"), ("a/l", "../src/x"), ("l", "a/../b"), ("l", "x")] {
+            assert!(link_stays_inside(path, to), "{path} -> {to}");
+        }
+        for (path, to) in [("l", "../x"), ("a/l", "../../x"), ("l", "/etc/passwd"), ("l", ""), ("a/l", "../../a/x")] {
+            assert!(!link_stays_inside(path, to), "{path} -> {to}");
+        }
+    }
+
+    #[test]
+    fn arrivals_remember_the_senders_time_until_touched() {
+        let root = scratch("arr").join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("f"), "x").unwrap();
+        let t = filetime::FileTime::from_last_modification_time(&std::fs::metadata(root.join("f")).unwrap());
+        let mut a = Arrivals::default();
+        a.files.insert("f".into(), (1234, t.unix_seconds(), t.nanoseconds()));
+        a.save(&root).unwrap();
+        let list = || {
+            let mut e = walk(&root, &Filter::default()).unwrap();
+            Arrivals::load(&root).restore(&root, &mut e);
+            e[0].mtime
+        };
+        assert_eq!(list(), 1234);
+        filetime::set_file_mtime(root.join("f"), filetime::FileTime::from_unix_time(99, 0)).unwrap();
+        assert_eq!(list(), 99, "changed on the server: its own time shows");
+        let _ = std::fs::remove_dir_all(root.parent().unwrap());
+    }
+
+    /// Two ends in memory.
+    struct Pipe(std::collections::VecDeque<(u8, Vec<u8>)>);
+    impl FrameIo for Pipe {
+        async fn read_frame(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
+            Ok(self.0.pop_front())
+        }
+        async fn write_frame(&mut self, tag: u8, payload: &[u8]) -> Result<()> {
+            assert!(payload.len() < PART + 4096, "a frame of {} bytes", payload.len());
+            self.0.push_back((tag, payload.to_vec()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn big_files_travel_in_parts_and_as_deltas() {
+        let dir = scratch("parts");
+        let mut seed = 7u64;
+        let mut big: Vec<u8> = (0..PART * 2 + 12345)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed as u8
+            })
+            .collect();
+        for (round, size) in [(0, 0), (0, 1), (0, PART), (0, big.len()), (1, big.len())] {
+            let (src, dst) = (dir.join("src"), dir.join(format!("dst{size}")));
+            if round == 1 {
+                // An insertion near the front shifts everything after it.
+                big.splice(1000..1000, *b"inserted");
+            }
+            let data = if round == 1 { &big[..] } else { &big[..size] };
+            std::fs::write(&src, data).unwrap();
+            let (sig, bl) = signature_for(&dst);
+            let index = (!sig.is_empty()).then(|| rsync::Index::new(rsync::sig_from_bytes(&sig).unwrap(), bl));
+            let mut io = Pipe(Default::default());
+            let hdr = FileHdr { hash: None, part_len: 0, ..whole(&format!("dst{size}"), data, 0o644) };
+            let wire = send_file(&mut io, tag::PUT, open_no_follow(&src).unwrap(), &hdr, index.as_ref(), |_, _| {}).await.unwrap();
+            if round == 1 {
+                assert!(wire < 200_000, "delta of {wire} bytes");
+            }
+            let mut inc = None;
+            while let Some((_, p)) = io.read_frame().await.unwrap() {
+                let (h, d): (FileHdr, _) = unpack_hdr(&p).unwrap();
+                put_file(&dir, &mut inc, &h, d, filetime::FileTime::now()).unwrap();
+            }
+            assert!(inc.is_none());
+            assert!(std::fs::read(&dst).unwrap() == data, "size {size}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tmp_names_are_unique() {
+        assert_ne!(tmp_path_for(Path::new("/d/f")), tmp_path_for(Path::new("/d/f")));
+    }
+
+    #[test]
+    fn the_binary_carries_all_its_source() {
+        let mut have: Vec<String> = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/src"))
+            .unwrap()
+            .map(|e| format!("src/{}", e.unwrap().file_name().to_str().unwrap()))
+            .collect();
+        have.sort();
+        let listed: Vec<&str> = SOURCE.iter().map(|(n, _)| *n).filter(|n| n.starts_with("src/")).collect();
+        assert_eq!(have, listed);
     }
 
     #[cfg(unix)]
@@ -1413,51 +1788,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn apply_put_confines_paths() {
-        let dir = std::env::temp_dir().join(format!("cr-put-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+    fn puts_are_confined() {
+        let dir = scratch("put");
         let root = dir.join("root");
         std::fs::create_dir_all(&root).unwrap();
         for bad in ["../../evil", "/tmp/evil-abs", "a/../../evil"] {
-            let hdr = FileHdr {
-                path: bad.into(),
-                mode: 0o644,
-                mtime: 0,
-                kind: KIND_FILE,
-                link: None,
-                delta: false,
-                block_len: 0,
-                exists: true,
-                len: 3,
-            };
-            assert!(apply_put(&root, &hdr, b"abc").is_err(), "{bad}");
+            assert!(put_file(&root, &mut None, &whole(bad, b"abc", 0o644), b"abc", filetime::FileTime::now()).is_err(), "{bad}");
         }
-        // A symlink pointing outside the root is refused.
-        let hdr = FileHdr {
-            path: "link".into(),
-            mode: 0o777,
-            mtime: 0,
-            kind: KIND_LINK,
-            link: Some("../../etc/passwd".into()),
-            delta: false,
-            block_len: 0,
-            exists: true,
-            len: 0,
-        };
-        assert!(apply_put(&root, &hdr, &[]).is_err());
-        let hdr = FileHdr {
-            path: "link2".into(),
-            mode: 0o777,
-            mtime: 0,
-            kind: KIND_LINK,
-            link: Some("/etc/passwd".into()),
-            delta: false,
-            block_len: 0,
-            exists: true,
-            len: 0,
-        };
-        assert!(apply_put(&root, &hdr, &[]).is_err());
+        for to in ["../../etc/passwd", "/etc/passwd"] {
+            let hdr = FileHdr { path: "link".into(), kind: KIND_LINK, link: Some(to.into()), exists: true, ..Default::default() };
+            assert!(apply_put(&root, &hdr).is_err(), "{to}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

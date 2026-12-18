@@ -8,14 +8,14 @@
 //!    overhead; the universal fallback when the agent can't run (e.g. the
 //!    remote has a different CPU/OS than the local machine).
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use tokio::sync::mpsc;
 
-use crate::agent::Agent;
+use crate::agent::{self, Agent, Changed};
 use crate::progress::Progress;
-use crate::runner::{Context, shell_join};
+use crate::runner::Context;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Compressor {
@@ -51,8 +51,6 @@ pub enum Transfer {
     Delta,
     /// Stream a tar archive (optionally compressed), always full.
     Tar { compressor: Compressor },
-    /// GNU tar incremental archives (local snapshot file).
-    TarIncremental,
 }
 
 impl Transfer {
@@ -70,7 +68,6 @@ impl Transfer {
             Transfer::Tar {
                 compressor: Compressor::Zstd,
             } => "tar-zstd",
-            Transfer::TarIncremental => "tar-inc",
         }
     }
 
@@ -78,50 +75,13 @@ impl Transfer {
         match self {
             Transfer::Auto => auto_sync(ctx).await,
             Transfer::Delta => delta_sync(ctx).await,
-            Transfer::Tar { compressor } => tar_sync(ctx, *compressor, None).await,
-            Transfer::TarIncremental => {
-                let snar = snapshot_path(&ctx.host, &ctx.project.name)?;
-                if !ctx.runner.dry_run
-                    && let Some(dir) = snar.parent()
-                {
-                    std::fs::create_dir_all(dir)?;
-                    // The snapshot leaks the project's file list; keep the
-                    // cache dir private on multi-user machines.
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-                        if let Some(base) = dir.parent() {
-                            let _ = std::fs::set_permissions(base, std::fs::Permissions::from_mode(0o700));
-                        }
-                    }
-                }
-                tar_sync(ctx, Compressor::None, Some(&snar)).await
-            }
+            Transfer::Tar { compressor } => tar_sync(ctx, *compressor).await,
         }
     }
 }
 
-fn snapshot_path(host: &str, project: &str) -> Result<PathBuf> {
-    let sane: String = host
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '.' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    let home =
-        std::env::home_dir().ok_or_else(|| anyhow::anyhow!("could not determine home directory"))?;
-    Ok(home
-        .join(".cache/cargo-remote/inc")
-        .join(format!("{sane}-{project}.snar")))
-}
-
-/// Delta sync through the remote agent; falls back to incremental tar when
-/// the agent can't run on the remote (different OS/arch).
+/// Delta sync through the remote agent; falls back to a full tar stream
+/// when no agent can run there.
 async fn delta_sync(ctx: &Context) -> Result<()> {
     if ctx.runner.dry_run {
         ctx.runner.show_line(&format!(
@@ -134,18 +94,26 @@ async fn delta_sync(ctx: &Context) -> Result<()> {
     }
     match ctx.ensure_agent().await? {
         Some(agent_q) => {
-            let mut agent = Agent::start(ctx.require_ssh()?, &agent_q).await?;
+            let filter = ctx.filter()?;
             let mut progress = Progress::new("sync", &ctx.runner);
-            let stats = agent
-                .sync(
-                    &ctx.project.root,
-                    &ctx.remote_dir(),
-                    &ctx.excludes(),
-                    true,
-                    &mut progress,
-                )
-                .await?;
-            agent.quit().await?;
+            let mut tries = 0;
+            let stats = loop {
+                let mut agent = Agent::start(ctx.require_ssh()?, &agent_q).await?;
+                match agent.sync(&ctx.project.root, &ctx.remote_dir(), &filter, &mut progress).await {
+                    Ok(stats) => {
+                        agent.quit().await?;
+                        break stats;
+                    }
+                    // Someone is editing: take it from the top, with the
+                    // tree as it is now.
+                    Err(e) if e.is::<Changed>() && tries < 5 => {
+                        tries += 1;
+                        eprintln!("cargo-remote: {e}; syncing again");
+                        tokio::time::sleep(std::time::Duration::from_millis(200 << tries)).await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
             progress.finish(&format!(
                 "{} files changed, {} sent ({} full size)",
                 stats.files,
@@ -154,16 +122,7 @@ async fn delta_sync(ctx: &Context) -> Result<()> {
             ));
             Ok(())
         }
-        None => {
-            if ctx.runner.verbose {
-                eprintln!("cargo-remote: agent unavailable on remote; using incremental tar");
-            }
-            let snar = snapshot_path(&ctx.host, &ctx.project.name)?;
-            if let Some(dir) = snar.parent() {
-                std::fs::create_dir_all(dir)?;
-            }
-            tar_sync(ctx, Compressor::None, Some(&snar)).await
-        }
+        None => tar_sync(ctx, Compressor::Gzip).await,
     }
 }
 
@@ -188,87 +147,137 @@ async fn auto_sync(ctx: &Context) -> Result<()> {
         if ctx.runner.verbose {
             eprintln!("auto: cold remote -> tar-gz stream");
         }
-        tar_sync(ctx, Compressor::Gzip, None).await
+        tar_sync(ctx, Compressor::Gzip).await
     }
 }
 
-/// Stream a tar archive over an exec channel:
-/// `tar [excludes] -C ROOT -cf - . | [compress]`  ==>  remote `mkdir -p D && [decompress |] tar -x`
-async fn tar_sync(
-    ctx: &Context,
-    compressor: Compressor,
-    incremental_snapshot: Option<&Path>,
-) -> Result<()> {
-    let mut tar_args: Vec<String> = Vec::new();
-    if let Some(snar) = incremental_snapshot {
-        tar_args.push(format!("--listed-incremental={}", snar.display()));
-    }
-    for e in ctx.excludes() {
-        tar_args.push(format!("--exclude=./{e}"));
-    }
-    tar_args.push("-C".into());
-    tar_args.push(ctx.project.root.display().to_string());
-    tar_args.push("-cf".into());
-    tar_args.push("-".into());
-    tar_args.push(".".into());
-
-    let mut remote = format!("mkdir -p {}", ctx.remote_dir_q());
-    remote.push_str(" && ");
-    if incremental_snapshot.is_some() {
-        // --listed-incremental=/dev/null processes deletions from the archive.
-        remote.push_str("tar -x --listed-incremental=/dev/null -f -");
+/// Make the remote directory match by tar: delete what's gone here, then
+/// stream everything. What to send and what to leave alone comes from the
+/// same filter as the delta sync.
+async fn tar_sync(ctx: &Context, compressor: Compressor) -> Result<()> {
+    let dir_q = ctx.remote_dir_q();
+    let de = compressor.decompress_stage();
+    // -o: the files are the remote user's, also when that is root.
+    let extract = if de.is_empty() {
+        format!("tar -xof - -C {dir_q}")
     } else {
-        let de = compressor.decompress_stage();
-        if de.is_empty() {
-            remote.push_str("tar -xf -");
-        } else {
-            remote.push_str(&format!("{de} | tar -xf -"));
-        }
-    }
-    remote.push_str(&format!(" -C {}", ctx.remote_dir_q()));
-
-    let mut local_line = format!("tar {}", shell_join(tar_args.iter().map(|s| s.as_str())));
-    let comp = compressor.compress_prog();
-    if incremental_snapshot.is_none() && !comp.is_empty() {
-        local_line.push_str(&format!(" | {comp} -c"));
-    }
-
+        format!("{de} | tar -xof - -C {dir_q}")
+    };
     if ctx.runner.dry_run {
-        ctx.runner
-            .show_line(&format!("{local_line}  ==>  ssh-exec {}: {remote}", ctx.host));
+        let comp = compressor.compress_prog();
+        let pipe = if comp.is_empty() { String::new() } else { format!(" | {comp} -c") };
+        ctx.runner.show_line(&format!(
+            "tar -C {} -cf - <files>{pipe}  ==>  ssh-exec {}: mkdir -p {dir_q} && {extract}",
+            crate::runner::shell_quote(&ctx.project.root.display().to_string()),
+            ctx.host
+        ));
         return Ok(());
     }
-
     let ssh = ctx.require_ssh()?;
-    let (tx, rx) = mpsc::channel::<bytes::Bytes>(8);
-    let incremental = incremental_snapshot.is_some();
-    let label = if incremental {
-        "sync (tar-inc)".to_string()
-    } else {
-        match compressor {
-            Compressor::None => "sync (tar)".to_string(),
-            Compressor::Gzip => "sync (tar-gz)".to_string(),
-            Compressor::Zstd => "sync (tar-zstd)".to_string(),
-        }
+    let filter = ctx.filter()?;
+    let files = agent::local_files(&ctx.project.root, &filter)?;
+
+    // What is there now, and shouldn't be. Files and directories apart, as
+    // they are removed differently.
+    let find = format!(
+        "mkdir -p {dir_q} && cd {dir_q} && find . -path ./target -prune -o ! -type d -print0 && printf '//\\0' && \
+         find . -path ./target -prune -o -type d -print0"
+    );
+    let (code, out) = ssh.exec_capture(&find).await?;
+    anyhow::ensure!(code == 0, "cannot list {} on {} (exit code {code})", ctx.remote_dir(), ctx.host);
+    let listed: Vec<&str> = out.split(|b| *b == 0).filter_map(|p| std::str::from_utf8(p).ok()).collect();
+    let split = listed.iter().position(|p| *p == "//").unwrap_or(listed.len());
+    let (there, dirs) = (&listed[..split], listed.get(split + 1..).unwrap_or(&[]));
+    let gone = |paths: &[&str], dirs: bool| -> Vec<String> {
+        let here: std::collections::HashSet<&str> = files.iter().filter(|m| m.is_dir() == dirs).map(|m| m.path.as_str()).collect();
+        let mut gone: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.strip_prefix("./"))
+            .filter(|p| !p.is_empty() && !here.contains(p) && !filter.excluded(p))
+            .map(|p| format!("./{p}"))
+            .collect();
+        gone.sort_by_key(|p| std::cmp::Reverse(p.matches('/').count()));
+        gone
     };
-    let progress = Progress::new(&label, &ctx.runner);
-    let producer =
-        std::thread::spawn(move || run_tar_pipeline(tar_args, compressor, incremental, tx, progress));
-    let code = ssh.exec_send(&remote, rx).await?;
+    for (paths, rm) in [(gone(there, false), "rm -f --"), (gone(dirs, true), "rmdir --")] {
+        if paths.is_empty() {
+            continue;
+        }
+        let (tx, rx) = mpsc::channel::<bytes::Bytes>(1);
+        let list = paths.iter().flat_map(|p| p.bytes().chain([0])).collect::<Vec<u8>>();
+        tokio::spawn(async move { tx.send(list.into()).await });
+        // A directory that still holds excluded files stays.
+        let tolerate = if rm.starts_with("rmdir") { " 2>/dev/null; true" } else { "" };
+        let code = ssh.exec_send(&format!("cd {dir_q} && xargs -0 {rm}{tolerate}"), rx).await?;
+        anyhow::ensure!(code == 0, "cannot delete old files on {} (exit code {code})", ctx.host);
+    }
+
+    // The list goes through a file: there can be more names than fit on a
+    // command line. "./" keeps names starting with a dash from being options.
+    let list = TempList::new(files.iter().flat_map(|m| b"./".iter().copied().chain(m.path.bytes()).chain([0])).collect())?;
+    let tar_args: Vec<String> = vec![
+        "-C".into(),
+        ctx.project.root.display().to_string(),
+        "--no-recursion".into(),
+        "--null".into(),
+        "-cf".into(),
+        "-".into(),
+        "-T".into(),
+        list.0.display().to_string(),
+    ];
+    let (tx, rx) = mpsc::channel::<bytes::Bytes>(8);
+    let progress = Progress::new(
+        match compressor {
+            Compressor::None => "sync (tar)",
+            Compressor::Gzip => "sync (tar-gz)",
+            Compressor::Zstd => "sync (tar-zstd)",
+        },
+        &ctx.runner,
+    );
+    let producer = std::thread::spawn(move || run_tar_pipeline(tar_args, compressor, tx, progress));
+    let code = ssh.exec_send(&extract, rx).await?;
     producer
         .join()
         .map_err(|_| anyhow::anyhow!("tar pipeline thread panicked"))??;
+    drop(list);
     if code != 0 {
         bail!("tar transfer failed with exit code {code}");
     }
     Ok(())
 }
 
+/// A private temporary file holding a list; removed when dropped.
+struct TempList(PathBuf);
+
+impl TempList {
+    fn new(data: Vec<u8>) -> Result<TempList> {
+        use std::io::Write as _;
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!("cargo-remote-{}-{nanos:x}.list", std::process::id()));
+        let mut oo = std::fs::OpenOptions::new();
+        oo.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            oo.mode(0o600);
+        }
+        let mut f = oo.open(&path).with_context(|| format!("create {}", path.display()))?;
+        let list = TempList(path);
+        f.write_all(&data)?;
+        Ok(list)
+    }
+}
+
+impl Drop for TempList {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// Run the local `tar [| compress]` pipeline, streaming bytes into `tx`.
 fn run_tar_pipeline(
     tar_args: Vec<String>,
     compressor: Compressor,
-    incremental: bool,
     tx: mpsc::Sender<bytes::Bytes>,
     mut progress: Progress,
 ) -> Result<()> {
@@ -277,12 +286,14 @@ fn run_tar_pipeline(
 
     let mut tar = Command::new("tar")
         .args(&tar_args)
+        // macOS tar: no AppleDouble "._x" files.
+        .env("COPYFILE_DISABLE", "1")
         .stdout(Stdio::piped())
         .spawn()
         .context("failed to run tar")?;
 
     let comp_prog = compressor.compress_prog();
-    let compress = !incremental && !comp_prog.is_empty();
+    let compress = !comp_prog.is_empty();
     let (mut reader, child): (Box<dyn Read + Send>, Option<std::process::Child>) =
         if compress {
             let mut c = Command::new(comp_prog)
@@ -321,7 +332,9 @@ fn run_tar_pipeline(
         let st = c.wait()?;
         anyhow::ensure!(st.success(), "{comp_prog} failed: {st}");
     }
-    anyhow::ensure!(tar_status.success(), "tar failed: {tar_status}");
+    // GNU tar's 1 is "a file changed as we read it": it was sent, and the
+    // next run sends what it has become.
+    anyhow::ensure!(tar_status.success() || tar_status.code() == Some(1), "tar failed: {tar_status}");
     progress.finish(&format!("{} streamed", human(total)));
     Ok(())
 }

@@ -59,8 +59,37 @@ impl Project {
     }
 }
 
+/// The project's name on `host`: its directory's, unless another checkout in
+/// a directory of the same name got there first; then with a tag of its path.
+/// (With one name, each would keep overwriting the other's sources.)
+/// `claim` records it.
+pub fn claim_name(host: &str, project: &Project, claim: bool) -> String {
+    let Some(home) = std::env::home_dir() else { return project.name.clone() };
+    claim_name_in(&home.join(".cache/cargo-remote/projects"), host, project, claim)
+}
+
+fn claim_name_in(dir: &Path, host: &str, project: &Project, claim: bool) -> String {
+    let root = project.root.to_string_lossy().into_owned();
+    let tagged = format!("{}-{}", project.name, short_tag(&root));
+    let file = |name: &str| dir.join(format!("{}-{name}", crate::file_safe(host)));
+    let owner = |name: &str| std::fs::read_to_string(file(name)).ok();
+    if owner(&tagged).is_some() {
+        return tagged;
+    }
+    let name = match owner(&project.name) {
+        // Its checkout may have been deleted or moved: then the name is free.
+        Some(o) if o != root && Path::new(&o).join("Cargo.toml").is_file() => tagged,
+        _ => project.name.clone(),
+    };
+    if claim {
+        // Only a convenience: not worth failing the run.
+        let _ = crate::private_dir(dir).and_then(|()| std::fs::write(file(&name), &root));
+    }
+    name
+}
+
 /// Derive the remote project key from the local directory name. The name is
-/// embedded in remote paths (and in the local sync snapshot file name), so
+/// embedded in remote paths, so
 /// anything outside `[A-Za-z0-9._-]` is replaced with `_`; a short content
 /// tag is appended to keep distinct directories distinct and detectable.
 fn remote_safe_name(raw: &str) -> String {
@@ -83,7 +112,7 @@ fn remote_safe_name(raw: &str) -> String {
 
 /// First 8 hex chars of BLAKE2b-512 of `s`; a deterministic disambiguation
 /// tag for names that needed sanitizing.
-fn short_tag(s: &str) -> String {
+pub(crate) fn short_tag(s: &str) -> String {
     use blake2::Digest;
     let digest = blake2::Blake2b512::digest(s.as_bytes());
     digest[..4].iter().map(|b| format!("{b:02x}")).collect()
@@ -145,29 +174,40 @@ impl CargoSubcommand {
     }
 }
 
-/// Determine the cargo profile directory name from pass-through args:
-/// `--release` -> "release", `--profile p` / `--profile=p` -> p, default
-/// "debug". The name lands in a remote shell `find` line and a local path,
-/// so it is restricted to cargo's own profile-name character set.
+/// Where `cargo build <args>` puts its binaries, under `target/`: "debug",
+/// "release", "x86_64-unknown-linux-musl/release". The parts land in a remote
+/// shell line and a local path, so they are restricted to the characters of
+/// cargo's own names.
 pub fn profile_from_args(args: &[String]) -> anyhow::Result<String> {
-    let mut profile = "debug".to_string();
+    let mut profile = None;
+    let mut target = None;
     let mut i = 0;
     while i < args.len() {
-        let a = &args[i];
+        let a = args[i].as_str();
+        let mut value = |name: &str| -> Option<String> {
+            if a == name {
+                i += 1;
+                return args.get(i).cloned();
+            }
+            a.strip_prefix(name).and_then(|r| r.strip_prefix('=')).map(str::to_string)
+        };
         if a == "--" {
             break; // everything after `--` belongs to the test/binary harness
-        } else if a == "--release" {
-            profile = "release".to_string();
-        } else if a == "--profile" {
-            if let Some(p) = args.get(i + 1) {
-                profile = p.clone();
-                i += 1;
-            }
-        } else if let Some(p) = a.strip_prefix("--profile=") {
-            profile = p.to_string();
+        } else if a == "--release" || a == "-r" {
+            profile = Some("release".to_string());
+        } else if let Some(p) = value("--profile") {
+            profile = Some(p);
+        } else if let Some(t) = value("--target") {
+            target = Some(t);
+        } else if a == "--target-dir" || a.starts_with("--target-dir=") {
+            anyhow::bail!(
+                "--target-dir is not supported: the remote build cache is always the project's \
+                 target/ there. Use --remote-dir to put it elsewhere."
+            );
         }
         i += 1;
     }
+    let profile = profile.unwrap_or_else(|| "debug".to_string());
     anyhow::ensure!(
         !profile.is_empty()
             && profile
@@ -175,7 +215,21 @@ pub fn profile_from_args(args: &[String]) -> anyhow::Result<String> {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')),
         "invalid --profile name '{profile}': expected [A-Za-z0-9_-]+"
     );
-    Ok(profile)
+    // Cargo's built-in profiles share two directories.
+    let dir = match profile.as_str() {
+        "dev" | "test" => "debug",
+        "bench" => "release",
+        p => p,
+    };
+    let Some(t) = target else { return Ok(dir.to_string()) };
+    // A custom target's directory is its file's name: "specs/x.json" -> "x".
+    let t = t.rsplit('/').next().unwrap_or("");
+    let t = t.strip_suffix(".json").unwrap_or(t);
+    anyhow::ensure!(
+        t.starts_with(|c: char| c.is_ascii_alphanumeric()) && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')),
+        "invalid --target name '{t}'"
+    );
+    Ok(format!("{t}/{dir}"))
 }
 
 #[cfg(test)]
@@ -203,8 +257,49 @@ mod tests {
 
     #[test]
     fn explicit_profile() {
-        assert_eq!(profile_from_args(&args(&["--profile", "dev"])).unwrap(), "dev");
+        assert_eq!(profile_from_args(&args(&["--profile", "dev"])).unwrap(), "debug");
         assert_eq!(profile_from_args(&args(&["--profile=custom"])).unwrap(), "custom");
+    }
+
+    #[test]
+    fn built_in_profiles_and_targets_use_cargos_directories() {
+        for (a, want) in [
+            (&["-r"][..], "release"),
+            (&["--profile=test"], "debug"),
+            (&["--profile", "bench"], "release"),
+            (&["--target", "x86_64-unknown-linux-musl", "--release"], "x86_64-unknown-linux-musl/release"),
+            (&["--target=aarch64-apple-darwin"], "aarch64-apple-darwin/debug"),
+            (&["--target", "specs/my-board.json"], "my-board/debug"),
+        ] {
+            assert_eq!(profile_from_args(&args(a)).unwrap(), want, "{a:?}");
+        }
+        for bad in [&["--target", "x;id"][..], &["--target", ".."], &["--target-dir", "/x"], &["--target", ""]] {
+            assert!(profile_from_args(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn same_named_checkouts_stay_apart() {
+        let dir = std::env::temp_dir().join(format!("cr-claim-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let make = |at: &str| {
+            let root = dir.join(at).join("app");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("Cargo.toml"), "").unwrap();
+            Project { root, name: "app".into() }
+        };
+        let (a, b) = (make("a"), make("b"));
+        let names = dir.join("names");
+        assert_eq!(claim_name_in(&names, "h", &a, true), "app");
+        let tagged = claim_name_in(&names, "h", &b, true);
+        assert!(tagged.starts_with("app-"), "{tagged}");
+        assert_eq!(claim_name_in(&names, "h", &a, true), "app");
+        assert_eq!(claim_name_in(&names, "other-host", &b, true), "app");
+        // b keeps its name (and build cache) when a goes.
+        std::fs::remove_dir_all(&a.root).unwrap();
+        assert_eq!(claim_name_in(&names, "h", &b, true), tagged);
+        assert_eq!(claim_name_in(&names, "h", &make("c"), true), "app");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -255,7 +350,7 @@ mod tests {
 
     #[test]
     fn accepts_realistic_profiles() {
-        for good in ["dev", "release", "release-lto", "ci_test-2", "BENCH3"] {
+        for good in ["release", "release-lto", "ci_test-2", "BENCH3"] {
             assert_eq!(
                 profile_from_args(&args(&["--profile", good])).unwrap(),
                 good

@@ -132,7 +132,7 @@ pub struct RemoteOpts {
     /// Copy built binaries back into the local target/ dir after `build`.
     /// (Enabled by default; always off unless forced when the host came
     /// from a project-level config file.)
-    #[arg(long, overrides_with = "no_copy_back", default_value = None)]
+    #[arg(long, overrides_with = "no_copy_back", num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub copy_back: Option<bool>,
 
     /// After a build, apply the remote Cargo.lock to the local checkout
@@ -153,10 +153,19 @@ pub struct RemoteOpts {
     #[arg(long)]
     pub exclude_git: bool,
 
-    /// Extra path (relative to project root) to exclude from the sync.
-    /// May be repeated.
+    /// Extra path (relative to project root) to exclude from the sync; `*`
+    /// matches within one path component. May be repeated.
     #[arg(long, value_name = "PATH")]
     pub exclude: Vec<String>,
+
+    /// Send this path although git ignores it (a generated file the build
+    /// needs). May be repeated.
+    #[arg(long, value_name = "PATH")]
+    pub include: Vec<String>,
+
+    /// Also send what .gitignore leaves out (secrets and uploads included).
+    #[arg(long)]
+    pub no_gitignore: bool,
 
     /// Environment variable to set on the remote build, KEY=VALUE.
     /// May be repeated. (RUSTFLAGS is forwarded automatically if set locally.)
@@ -196,6 +205,8 @@ impl RemoteOpts {
             no_sync: other.no_sync || self.no_sync,
             exclude_git: other.exclude_git || self.exclude_git,
             exclude: [self.exclude.clone(), other.exclude.clone()].concat(),
+            include: [self.include.clone(), other.include.clone()].concat(),
+            no_gitignore: other.no_gitignore || self.no_gitignore,
             env: [self.env.clone(), other.env.clone()].concat(),
             toolchain: other.toolchain.clone().or_else(|| self.toolchain.clone()),
             dry_run: other.dry_run || self.dry_run,
@@ -230,6 +241,6 @@ pub enum TransferMode {
     TarGz,
     /// Stream a zstd-compressed tar archive over ssh (always full).
     TarZstd,
-    /// GNU tar incremental archives (snapshot file kept locally).
+    /// Same as tar-gz (accepted for compatibility).
     TarInc,
 }

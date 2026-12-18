@@ -101,7 +101,9 @@ verbose = true       # echo each step instead (also reveals env values)
 | `transfer` | string | `"auto"` | `--transfer` | yes | Source sync mode: `auto`, `rsync`, `rsync-z`, `tar`, `tar-gz`, `tar-zstd`, `tar-inc` |
 | `sync` | bool | `true` | `--no-sync` | yes | Sync sources before running the remote command |
 | `exclude_git` | bool | `false` | `--exclude-git` | yes | Also exclude `.git/` from the sync (`target/` is always excluded) |
-| `exclude` | list of strings | `[]` | `--exclude` | yes | Extra root-anchored paths to exclude (accumulates across files) |
+| `exclude` | list of strings | `[]` | `--exclude` | yes | Extra root-anchored paths to exclude; `*` matches within one component, e.g. `".env*"` (accumulates across files) |
+| `gitignore` | bool | `true` | `--no-gitignore` | yes | Leave out what git ignores (`git ls-files` decides: tracked files always go) |
+| `include` | list of strings | `[]` | `--include` | yes | Root-anchored paths to send although git ignores them, e.g. generated sources (accumulates). `Cargo.lock` always goes |
 | `env` | list of strings | `[]` | `--env` | yes | `KEY=VALUE` pairs set for the remote build (accumulates; `RUSTFLAGS` is always forwarded when set locally) |
 | `toolchain` | string | — | `--toolchain` | yes | Rust toolchain on the remote via the rustup shim, e.g. `"nightly"` |
 | `verbose` | bool | `false` | `-v/--verbose` | yes | Logs: echo each step/command; also reveals `env` values in status lines |
@@ -160,9 +162,18 @@ and disk — against the live host (see
 
 ## Notes
 
-- Runs are serialized per project+host with a lock in
-  `~/.cache/cargo-remote/locks` (a stale lock from a crashed process is
-  reclaimed automatically on unix).
+- Runs on the same project and host take turns (a lock in
+  `~/.cache/cargo-remote/locks`, dropped by the system with the process).
+  Other projects, and other checkouts, run side by side.
+- A project is named after its directory. A second checkout in a directory
+  of the same name gets a tag (`app-1a2b3c4d`), so each has its own sources
+  and build cache.
+- Synced files are dated by the server's clock on arrival: cargo compares
+  them with its builds there, and a local clock running behind would
+  otherwise give a stale binary. The local date is remembered to tell what
+  changed.
+- A path that is excluded is also never deleted on the server: a file sent
+  before it was excluded stays there until you remove it.
 - The sync agent is verified by a hash of the binary (not just a version
   string) on every run; a mismatch re-uploads it. The agent directory on the
   remote is kept at mode 0700.
@@ -173,7 +184,7 @@ and disk — against the live host (see
 - Status lines show `env` values as `KEY=***` (they are usually secrets);
   `-v/--verbose` reveals them.
 - After a build, if the remote `Cargo.lock` differs from local, the remote
-  copy is saved to `Cargo.lock.remote` in the project root for review;
+  copy is saved to `Cargo.lock.remote` in the project root for review (with no local lockfile, as `Cargo.lock`);
   `--update-lockfile` applies it to `Cargo.lock` directly (atomic write).
 - `copy_back` from the config can be overridden per run with
   `--copy-back` / `--no-copy-back`; `sync` likewise with `--no-sync`.
@@ -182,4 +193,4 @@ and disk — against the live host (see
   on for that run.
 - The agent (the helper binary cargo-remote installs on the remote on first
   use) is unaffected by these files; it always lives at
-  `<remote_dir>/.cargo-remote/agent`.
+  `<remote_dir>/.cargo-remote/agent-<hash>`, one per version in use.

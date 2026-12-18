@@ -16,6 +16,10 @@ $ ./target/release/mycrate --help        # the binary is back on your machine
 
 ## Highlights
 
+- **Respects `.gitignore`** — what git ignores (`.env`, `uploads/`, local
+  caches) is not sent. Exceptions with `--include`.
+- **Any size, checked** — files travel in small parts with a checksum of the
+  whole, so a multi-gigabyte binary needs no more memory than a small one.
 - **Zero remote setup** — the server needs only a shell, `tar`, and cargo.
   No `rsync`, no daemons, no system packages.
 - **No local SSH/rsync binaries either** — the SSH client is built in
@@ -92,13 +96,16 @@ selects a rustup toolchain on the server, `--exclude-git` also skips `.git/`,
    server (the same binary, uploaded once per host on first use) and speaks a
    framed protocol over an SSH channel. Files are compared by size/mtime and
    transferred as rsync-style deltas: rolling-checksum block signatures with
-   BLAKE2b strong hashes, so only changed blocks cross the wire. On a cold
-   remote (or when the server's OS/arch differs from yours, so the agent
-   binary can't run) it falls back to streaming a tar archive — no agent
-   needed.
+   BLAKE2b strong hashes, so only changed blocks cross the wire. A cold
+   remote gets one tar stream instead. Where your binary can't run (another
+   OS or CPU, an older glibc), the agent is built on the server, once, from
+   the source this binary carries; if that fails too, tar is used each time.
+   Either way the remote ends up with exactly your files: what you deleted
+   goes there too, except what is excluded.
 2. **Build.** The cargo command runs over an SSH channel with your
    environment (`RUSTFLAGS` is forwarded automatically). With an interactive
-   terminal a PTY is allocated; stdin is forwarded.
+   terminal a PTY is allocated; stdin is forwarded. If the client goes away
+   (Ctrl-C, a timeout, a dropped connection), the remote command is stopped.
 3. **Copy back.** After `build`, binaries in `target/<profile>/` are pulled
    to your local `target/` (delta transfer when the agent is available), and
    `Cargo.lock` is refreshed if the remote build changed it.
@@ -110,7 +117,7 @@ selects a rustup toolchain on the server, `--exclude-git` also skips `.git/`,
 | `auto` (default) | tar-gz stream when the remote has no copy yet, delta sync afterwards |
 | `rsync` | Built-in delta sync via the remote agent (no rsync binary involved) |
 | `tar` / `tar-gz` / `tar-zstd` | Stream a full tar archive, optionally compressed |
-| `tar-inc` | GNU tar incremental archives (local snapshot file) |
+| `tar-inc` | Same as `tar-gz` (kept for old configs) |
 
 ## Configuration
 
@@ -155,9 +162,8 @@ override with `--remote-dir`.
   connection.
 - Agent forwarding is not available: remote builds cannot fetch private
   `git+ssh` dependencies.
-- The delta-sync agent is the local binary copied to the server, so it only
-  runs when local and remote OS/arch match (e.g. linux/x86_64 → linux/x86_64).
-  Otherwise transfers automatically use tar.
+- The delta-sync agent is the local binary copied to the server. Where that
+  can't run, it is built there with the server's cargo (Rust 1.89 or later).
 
 ## License
 

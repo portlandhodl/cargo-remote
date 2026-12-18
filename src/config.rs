@@ -37,6 +37,10 @@ pub struct Config {
     pub exclude_git: Option<bool>,
     /// Extra root-anchored paths to exclude from the sync.
     pub exclude: Option<Vec<String>>,
+    /// Leave out what git ignores (default true).
+    pub gitignore: Option<bool>,
+    /// Root-anchored paths to send although git ignores them.
+    pub include: Option<Vec<String>>,
     /// Environment variables for the remote build, "KEY=VALUE".
     pub env: Option<Vec<String>>,
     /// Rust toolchain on the remote (via rustup shim), e.g. "nightly".
@@ -157,6 +161,8 @@ impl Config {
             sync: o.sync.or(self.sync),
             exclude_git: o.exclude_git.or(self.exclude_git),
             exclude: concat(self.exclude, o.exclude),
+            gitignore: o.gitignore.or(self.gitignore),
+            include: concat(self.include, o.include),
             env: concat(self.env, o.env),
             toolchain: o.toolchain.or(self.toolchain),
             verbose: o.verbose.or(self.verbose),

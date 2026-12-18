@@ -5,6 +5,7 @@
 //! are the same binary), so compatibility with real rsync is not needed.
 
 use std::collections::HashMap;
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use blake2::{Blake2b512, Digest};
 
@@ -109,12 +110,61 @@ fn emit_literal(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(bytes);
 }
 
-/// Generate a delta that transforms the file described by `sigs` into `new`.
-pub fn delta(new: &[u8], sigs: &[BlockSig], block_len: usize) -> Vec<u8> {
-    let mut by_roll: HashMap<(u64, u64), Vec<u32>> = HashMap::with_capacity(sigs.len());
-    for (i, s) in sigs.iter().enumerate() {
-        by_roll.entry((s.a, s.b)).or_default().push(i as u32);
+/// A signature indexed for matching, reusable over the parts of a big file.
+pub struct Index {
+    sigs: Vec<BlockSig>,
+    by_roll: HashMap<(u64, u64), Vec<u32>>,
+    pub block_len: usize,
+}
+
+impl Index {
+    pub fn new(sigs: Vec<BlockSig>, block_len: usize) -> Index {
+        let mut by_roll: HashMap<(u64, u64), Vec<u32>> = HashMap::with_capacity(sigs.len());
+        for (i, s) in sigs.iter().enumerate() {
+            by_roll.entry((s.a, s.b)).or_default().push(i as u32);
+        }
+        Index { sigs, by_roll, block_len }
     }
+}
+
+/// Fill `buf` from `r` as far as the file goes; returns the bytes read.
+pub fn read_full(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(n)
+}
+
+/// [`signature`] of everything in `r`, one block in memory at a time.
+pub fn signature_of(r: &mut impl Read, block_len: usize) -> std::io::Result<Vec<BlockSig>> {
+    let mut buf = vec![0u8; block_len];
+    let mut out = Vec::new();
+    loop {
+        let n = read_full(r, &mut buf)?;
+        if n == 0 {
+            return Ok(out);
+        }
+        out.extend(signature(&buf[..n], block_len));
+    }
+}
+
+/// Generate a delta that transforms the file described by `sigs` into `new`.
+#[cfg(test)]
+pub fn delta(new: &[u8], sigs: &[BlockSig], block_len: usize) -> Vec<u8> {
+    delta_with(new, &Index::new(sigs.to_vec(), block_len))
+}
+
+/// Generate a delta that makes `new` (a file, or a part of one) from the
+/// file `index` describes.
+pub fn delta_with(new: &[u8], index: &Index) -> Vec<u8> {
+    let Index { sigs, by_roll, block_len } = index;
+    let block_len = *block_len;
 
     let mut out = Vec::new();
     let mut lit_start = 0usize;
@@ -165,63 +215,71 @@ fn take<'a>(delta: &'a [u8], p: &mut usize, n: usize) -> anyhow::Result<&'a [u8]
     Ok(s)
 }
 
-/// Apply `delta` to `old`, producing the new file content.
+/// Apply `delta` to `old`, producing the new content in memory.
+#[cfg(test)]
+pub fn patch(old: &[u8], delta: &[u8], block_len: usize, expected_len: usize) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    patch_into(&mut std::io::Cursor::new(old), old.len() as u64, delta, block_len, expected_len as u64, &mut out)?;
+    Ok(out)
+}
+
+/// Apply `delta` to `old` (of `old_len` bytes), writing the result to `out`.
 ///
 /// `block_len` must be the same value the signature was made with (the
 /// sender picks it via [`block_len_for`]); it is re-validated. The delta is
 /// remote input: every op is bounds-checked, and total output may not exceed
-/// `expected_len` (the sender-provided new-file length), so a hostile delta
-/// cannot expand to arbitrary size.
-pub fn patch(
-    old: &[u8],
+/// `expected_len` (the sender-provided length), so a hostile delta cannot
+/// expand to arbitrary size.
+pub fn patch_into(
+    old: &mut (impl Read + Seek),
+    old_len: u64,
     delta: &[u8],
     block_len: usize,
-    expected_len: usize,
-) -> anyhow::Result<Vec<u8>> {
+    expected_len: u64,
+    out: &mut impl Write,
+) -> anyhow::Result<()> {
     anyhow::ensure!(
         block_len > 0 && block_len <= block_len_for(u64::MAX),
         "delta block_len out of range: {block_len}"
     );
-    let mut out = Vec::with_capacity(expected_len.min(1 << 24));
+    let mut written = 0u64;
+    let mut grow = |n: u64| {
+        written += n;
+        anyhow::ensure!(written <= expected_len, "delta expands past expected file length");
+        Ok(())
+    };
+    let mut buf = Vec::new();
+    let mut at = None;
     let mut p = 0usize;
     while p < delta.len() {
-        let grow_by;
         match take(delta, &mut p, 1)?[0] {
             OP_COPY => {
-                let ix = u32::from_le_bytes(take(delta, &mut p, 4)?.try_into().expect("4 bytes"))
-                    as usize;
-                let start = ix
-                    .checked_mul(block_len)
-                    .ok_or_else(|| anyhow::anyhow!("delta copy offset overflow"))?;
-                anyhow::ensure!(start < old.len(), "delta copy out of range");
-                let end = start.checked_add(block_len).map_or(old.len(), |e| e.min(old.len()));
-                grow_by = end - start;
-                anyhow::ensure!(
-                    out.len() + grow_by <= expected_len,
-                    "delta expands past expected file length"
-                );
-                out.extend_from_slice(&old[start..end]);
+                let ix = u32::from_le_bytes(take(delta, &mut p, 4)?.try_into().expect("4 bytes"));
+                let start = u64::from(ix) * block_len as u64;
+                anyhow::ensure!(start < old_len, "delta copy out of range");
+                let n = (old_len - start).min(block_len as u64);
+                grow(n)?;
+                buf.resize(n as usize, 0);
+                if at != Some(start) {
+                    old.seek(SeekFrom::Start(start))?;
+                }
+                old.read_exact(&mut buf)?;
+                at = Some(start + n);
+                out.write_all(&buf)?;
             }
             OP_LITERAL => {
-                let len = u32::from_le_bytes(take(delta, &mut p, 4)?.try_into().expect("4 bytes"))
-                    as usize;
-                grow_by = len;
-                anyhow::ensure!(
-                    out.len() + grow_by <= expected_len,
-                    "delta expands past expected file length"
-                );
-                out.extend_from_slice(take(delta, &mut p, len)?);
+                let len = u32::from_le_bytes(take(delta, &mut p, 4)?.try_into().expect("4 bytes"));
+                grow(u64::from(len))?;
+                out.write_all(take(delta, &mut p, len as usize)?)?;
             }
             op => anyhow::bail!("unknown delta op {op}"),
         }
-        let _ = grow_by;
     }
     anyhow::ensure!(
-        out.len() == expected_len,
-        "delta produced {} bytes, expected {expected_len}",
-        out.len()
+        written == expected_len,
+        "delta produced {written} bytes, expected {expected_len}"
     );
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(test)]

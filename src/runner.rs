@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
-use crate::agent::{Agent, PROTOCOL_VERSION, checked_basename, display_safe, version_line};
+use crate::agent::{self, Agent, PROTOCOL_VERSION, checked_basename, display_safe, version_line};
+use crate::filter::{self, Filter};
 use crate::progress::Progress;
 use crate::project::{CargoSubcommand, Project, profile_from_args};
 use crate::ssh::Ssh;
@@ -65,6 +66,11 @@ pub struct Context {
     /// Kept so the run lock lives until the Context is dropped.
     #[doc(hidden)]
     pub _run_lock: Option<crate::RunLock>,
+    /// Leave out what git ignores.
+    pub gitignore: bool,
+    /// Exceptions to that.
+    pub include: Vec<String>,
+    filter: std::sync::OnceLock<Filter>,
     agent: tokio::sync::OnceCell<Option<String>>,
 }
 
@@ -89,6 +95,9 @@ impl Context {
             ssh,
             requirements: Requirements::default(),
             _run_lock: None,
+            gitignore: true,
+            include: Vec::new(),
+            filter: std::sync::OnceLock::new(),
             agent: tokio::sync::OnceCell::new(),
         }
     }
@@ -101,12 +110,46 @@ impl Context {
 
     /// Root-anchored directory exclusions shared by all transfer modes.
     pub fn excludes(&self) -> Vec<String> {
-        let mut v = vec!["target".to_string()];
+        // Our own note about the lockfile isn't a source.
+        let mut v = vec!["target".to_string(), "Cargo.lock.remote".to_string()];
         if self.exclude_git {
             v.push(".git".into());
         }
         v.extend(self.extra_exclude.iter().cloned());
         v
+    }
+
+    /// What this run's sync leaves out; says so once.
+    pub fn filter(&self) -> Result<Filter> {
+        if let Some(f) = self.filter.get() {
+            return Ok(f.clone());
+        }
+        // The lockfile decides what is built: it goes along also where git
+        // ignores it (as libraries used to).
+        let include = [vec!["Cargo.lock".to_string()], self.include.clone()].concat();
+        let mut f = Filter::new(&self.excludes(), &include)?;
+        if self.gitignore
+            && let Some(ignored) = filter::git_ignored(&self.project.root)?
+        {
+            f.ignored = ignored;
+            let mut skipped: Vec<&str> = f
+                .ignored
+                .iter()
+                .map(String::as_str)
+                .filter(|p| !f.hard.iter().any(|h| h == p) && f.excluded(p))
+                .collect();
+            skipped.sort();
+            if !skipped.is_empty() {
+                let shown = if self.runner.verbose { skipped.len() } else { 4 };
+                let more = skipped.len().saturating_sub(shown);
+                eprintln!(
+                    "cargo-remote: not sending what git ignores: {}{} (--include PATH sends one anyway)",
+                    display_safe(&skipped[..shown.min(skipped.len())].join(", ")),
+                    if more > 0 { format!(" and {more} more") } else { String::new() }
+                );
+            }
+        }
+        Ok(self.filter.get_or_init(|| f).clone())
     }
 
     /// Remote project dir with a leading `~` kept as-is.
@@ -138,7 +181,7 @@ impl Context {
         self.check_requirements(false).await?;
         let remote_cmd = self.remote_cargo_command(CargoSubcommand::Clean, &[])?;
         let code = self.exec_remote(&remote_cmd).await?;
-        Ok(code as u8)
+        Ok(exit_code(code))
     }
 
     pub async fn build(&self, cmd: CargoSubcommand, args: &[String]) -> Result<u8> {
@@ -156,7 +199,7 @@ impl Context {
         let remote_cmd = self.remote_cargo_command(cmd, args)?;
         let code = self.exec_remote(&remote_cmd).await?;
         if code != 0 {
-            return Ok(code as u8);
+            return Ok(exit_code(code));
         }
 
         if cmd == CargoSubcommand::Build && self.copy_back {
@@ -176,7 +219,7 @@ impl Context {
         }
         let remote_cmd = self.remote_cargo_words(argv)?;
         let code = self.exec_remote(&remote_cmd).await?;
-        Ok(code as u8)
+        Ok(exit_code(code))
     }
 
     /// Run a remote command with terminal streaming (dry-run aware).
@@ -186,9 +229,11 @@ impl Context {
                 .show_line(&format!("ssh-exec {}: {remote_cmd}", self.host));
             return Ok(0);
         }
-        self.require_ssh()?
-            .exec_term(remote_cmd, self.interactive)
-            .await
+        // Without a terminal nothing tells the server we are gone (Ctrl-C, a
+        // timeout, a dropped connection), and an abandoned build would keep
+        // running and hold cargo's lock against the next one.
+        let cmd = if self.interactive { remote_cmd.to_string() } else { tied_to_stdin(remote_cmd) };
+        self.require_ssh()?.exec_term(&cmd, self.interactive).await
     }
 
     fn remote_cargo_command(&self, cmd: CargoSubcommand, args: &[String]) -> Result<String> {
@@ -437,7 +482,6 @@ impl Context {
             Transfer::Tar {
                 compressor: Compressor::Zstd,
             } => &["tar", "zstd"],
-            Transfer::TarIncremental => &["tar"],
             Transfer::Delta => &[], // agent only; tar merely a fallback
         };
         let mut missing_req = Vec::new();
@@ -525,96 +569,143 @@ impl Context {
 
     async fn bootstrap_agent(&self) -> Result<Option<String>> {
         let ssh = self.require_ssh()?;
+        let dir = format!("{}/.cargo-remote", self.remote_base.trim_end_matches('/'));
+        let dir_q = self.quote_remote(&dir);
 
-        // The agent is a copy of our own binary: platform must match.
-        let (_, out) = ssh.exec_capture("uname -sm").await?;
-        let uname = display_safe(&String::from_utf8_lossy(&out));
-        let mut parts = uname.split_whitespace();
-        let (os, arch) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        // The agent is a copy of our own binary, so the platform must match;
+        // failing that, one built there from our source. Each has its hash
+        // in its name: runs of different versions don't replace each other's.
+        let (src, own, own_tag) = (agent::source_tag(), version_line()?, agent::self_tag()?);
+        let built_q = format!("{dir_q}/agent-src-{src}");
+        let own_q = format!("{dir_q}/agent-{own_tag}");
+        let (code, out) = ssh
+            .exec_capture(&format!(
+                "uname -sm; {own_q} __agent --version 2>/dev/null || echo; {built_q} __agent --version 2>/dev/null || echo; \
+                 test -e {own_q}.bad && echo bad || echo; find {built_q}.failed -mmin -1440 2>/dev/null || true"
+            ))
+            .await?;
+        anyhow::ensure!(code == 0, "cannot look for the sync agent on {} (exit code {code})", self.host);
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let mut lines = text.lines().map(str::trim);
+        let mut line = || lines.next().unwrap_or("").to_string();
+        let (uname, own_there, built_there, bad, failed) = (line(), line(), line(), line(), line());
+        if own_there == own {
+            return Ok(Some(own_q));
+        }
+        let works = |v: &str| v.starts_with(&format!("{}+", agent::version_string()));
+        if works(&built_there) {
+            return Ok(Some(built_q));
+        }
+
         let local_os = match std::env::consts::OS {
             "linux" => "Linux",
             "macos" => "Darwin",
             other => other,
         };
-        if os != local_os || arch != std::env::consts::ARCH {
-            if self.runner.verbose {
-                eprintln!(
-                    "cargo-remote: remote platform '{os} {arch}' differs from local \
-                     '{local_os} {}' — sync agent disabled",
-                    std::env::consts::ARCH
-                );
+        let mut parts = uname.split_whitespace();
+        let same = parts.next() == Some(local_os) && norm_arch(parts.next().unwrap_or("")) == norm_arch(std::env::consts::ARCH);
+        if same && bad.is_empty() {
+            let exe = std::env::current_exe().context("locate own binary")?;
+            let data = std::fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
+            let total = data.len() as u64;
+            eprintln!(
+                "cargo-remote: installing sync agent on {} ({}, protocol v{PROTOCOL_VERSION})",
+                self.host,
+                human(total)
+            );
+            // Unguessable staging name; the directory is pinned to 0700 so a
+            // co-tenant cannot swap or snoop the installed agent. Agents of
+            // versions unused for a month go.
+            let nonce = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_q = format!("{own_q}.tmp.{}-{nonce:x}", std::process::id());
+            let cmd = format!(
+                "mkdir -p {dir_q} && chmod 700 {dir_q} && cat > {tmp_q} && chmod 755 {tmp_q} && mv -f {tmp_q} {own_q} && \
+                 {{ find {dir_q} -maxdepth 1 -name 'agent*' -type f -atime +30 -mtime +30 -exec rm -f {{}} + ; find {dir_q} -maxdepth 1 -name 'src-*' -mtime +1 -exec rm -rf {{}} + ; true; }} 2>/dev/null"
+            );
+            let mut progress = Progress::new("agent", &self.runner);
+            progress.set_totals(Some(total), None);
+            let code = self.send_bytes(&cmd, data, &mut progress).await?;
+            if code != 0 {
+                bail!("agent upload failed with exit code {code} (disk full, or {dir} not writable?)");
             }
-            return Ok(None);
+            progress.finish(&format!("uploaded {}", human(total)));
+
+            // uname matching is not enough: the binary must also start
+            // (older remote libc, noexec mounts, ... all refuse it).
+            let (_, out) = ssh.exec_capture(&format!("{own_q} __agent --version 2>/dev/null || true")).await?;
+            if String::from_utf8_lossy(&out).trim() == own {
+                return Ok(Some(own_q));
+            }
+            ssh.exec_capture(&format!("rm -f {own_q}; : > {own_q}.bad")).await?;
         }
 
-        let dir = format!("{}/.cargo-remote", self.remote_base.trim_end_matches('/'));
-        let dir_q = self.quote_remote(&dir);
-        let path_q = format!("{dir_q}/agent");
-        let want = version_line()?;
+        if failed.is_empty() {
+            match self.build_agent(&dir_q, &built_q).await {
+                Ok(()) => return Ok(Some(built_q)),
+                Err(e) => {
+                    eprintln!("cargo-remote: could not build the sync agent on {}: {e:#}", self.host);
+                    ssh.exec_capture(&format!("mkdir -p {dir_q} && : > {built_q}.failed")).await?;
+                }
+            }
+        }
+        eprintln!("cargo-remote: no sync agent runs on {}; sending everything by tar each time (correct, only slower)", self.host);
+        Ok(None)
+    }
 
-        let (_, out) = ssh
+    /// Build the agent on the server, with its own cargo, from the source
+    /// this binary carries.
+    async fn build_agent(&self, dir_q: &str, built_q: &str) -> Result<()> {
+        let ssh = self.require_ssh()?;
+        eprintln!(
+            "cargo-remote: this binary doesn't run on {} (another system, or an older libc); building the sync agent there, once (a minute or two)...",
+            self.host
+        );
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let src_q = format!("{dir_q}/src-{}-{nonce:x}", std::process::id());
+        let mut quiet = Progress::new("agent", &Runner { dry_run: false, verbose: false, sync_status: false });
+        for (i, (name, text)) in agent::SOURCE.iter().enumerate() {
+            let prepare = if i == 0 { format!("mkdir -p {dir_q} && chmod 700 {dir_q} && mkdir -p {src_q}/src && ") } else { String::new() };
+            let code = self.send_bytes(&format!("{prepare}cat > {src_q}/{name}"), text.as_bytes().to_vec(), &mut quiet).await?;
+            anyhow::ensure!(code == 0, "cannot write its source (exit code {code})");
+        }
+        // The default toolchain, not the project's, which may be too old.
+        let cargo = quote_remote_path(&self.cargo_path);
+        let (code, out) = ssh
             .exec_capture(&format!(
-                "test -x {path_q} && {path_q} __agent --version 2>/dev/null || true"
+                "cd {src_q} && unset RUSTFLAGS CARGO_TARGET_DIR CARGO_BUILD_TARGET; {cargo} build --release --locked >build.log 2>&1 && \
+                 mv -f target/release/cargo-remote {built_q}; r=$?; [ $r = 0 ] || tail -n 5 build.log; cd / && rm -rf {src_q}; exit $r"
             ))
             .await?;
-        if String::from_utf8_lossy(&out).trim() == want {
-            return Ok(Some(path_q));
-        }
+        anyhow::ensure!(code == 0, "{}", display_safe(String::from_utf8_lossy(&out).trim()));
+        let (_, out) = ssh.exec_capture(&format!("{built_q} __agent --version 2>/dev/null || true")).await?;
+        anyhow::ensure!(
+            String::from_utf8_lossy(&out).starts_with(&format!("{}+", agent::version_string())),
+            "it was built but doesn't run"
+        );
+        Ok(())
+    }
 
-        // Upload ourselves.
-        let exe = std::env::current_exe().context("locate own binary")?;
-        let data = std::fs::read(&exe).with_context(|| format!("read {}", exe.display()))?;
-        let total = data.len() as u64;
-        eprintln!(
-            "cargo-remote: installing sync agent on {} ({}, protocol v{PROTOCOL_VERSION})",
-            self.host,
-            human(total)
-        );
-        // Unguessable staging name; the directory is pinned to 0700 so a
-        // co-tenant cannot swap or snoop the installed agent.
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let tmp_q = format!("{path_q}.tmp.{}-{nonce:x}", std::process::id());
-        let cmd = format!(
-            "mkdir -p {dir_q} && chmod 700 {dir_q} && cat > {tmp_q} && chmod 755 {tmp_q} && mv -f {tmp_q} {path_q}"
-        );
+    /// Run `cmd` on the server with `data` as its stdin; its exit code.
+    async fn send_bytes(&self, cmd: &str, data: Vec<u8>, progress: &mut Progress) -> Result<u32> {
         let (tx, rx) = tokio::sync::mpsc::channel::<bytes::Bytes>(8);
-        let mut progress = Progress::new("agent", &self.runner);
-        progress.set_totals(Some(total), None);
-        let send = tokio::spawn(async move {
-            for chunk in data.chunks(256 * 1024) {
-                if tx.send(bytes::Bytes::copy_from_slice(chunk)).await.is_err() {
+        let data = bytes::Bytes::from(data);
+        let feed = async {
+            let mut at = 0;
+            while at < data.len() {
+                let end = (at + 256 * 1024).min(data.len());
+                if tx.send(data.slice(at..end)).await.is_err() {
                     break;
                 }
-                progress.advance(chunk.len() as u64, chunk.len() as u64);
+                progress.advance((end - at) as u64, (end - at) as u64);
+                at = end;
             }
-            progress
-        });
-        let code = ssh.exec_send(&cmd, rx).await?;
-        let progress = send
-            .await
-            .map_err(|_| anyhow::anyhow!("agent upload task panicked"))?;
-        if code != 0 {
-            bail!("agent upload failed with exit code {code}");
-        }
-        progress.finish(&format!("uploaded {}", human(total)));
-
-        // uname matching is not enough: the binary must also start (older
-        // remote glibc, noexec mounts, ... all refuse it). Verify, and let
-        // the caller fall back to tar when the agent can't run.
-        let (_, out) = ssh
-            .exec_capture(&format!("{path_q} __agent --version 2>/dev/null"))
-            .await?;
-        if String::from_utf8_lossy(&out).trim() != want {
-            eprintln!(
-                "cargo-remote: sync agent does not run on {} (binary incompatible, e.g. newer glibc required); using tar transfer",
-                self.host
-            );
-            return Ok(None);
-        }
-        Ok(Some(path_q))
+            drop(tx);
+        };
+        let (code, ()) = tokio::join!(self.require_ssh()?.exec_send(cmd, rx), feed);
+        code
     }
 
     /// After a remote build: find produced binaries on the remote and pull
@@ -651,18 +742,28 @@ impl Context {
 
         let dest = self.project.local_profile_dir(&profile);
         if files.is_empty() {
-            eprintln!("cargo-remote: no binaries found in remote target/{profile} (library crate?)");
+            eprintln!("cargo-remote: no binaries found in remote target/{profile} (a library, or only examples?)");
         } else {
             std::fs::create_dir_all(&dest)?;
             let mut progress = Progress::new("copy-back", &self.runner);
             progress.set_totals(None, Some(files.len() as u64));
             let names = if let Some(agent_q) = self.ensure_agent().await? {
-                let mut agent = Agent::start(ssh, &agent_q).await?;
-                let got = agent
-                    .fetch(&self.remote_dir(), &files, &dest, &mut progress)
-                    .await?;
-                agent.quit().await?;
-                got
+                // Another run may replace a binary as we read it.
+                let mut tries = 0;
+                loop {
+                    let mut agent = Agent::start(ssh, &agent_q).await?;
+                    match agent.fetch(&self.remote_dir(), &files, &dest, &mut progress).await {
+                        Ok(got) => {
+                            agent.quit().await?;
+                            break got;
+                        }
+                        Err(e) if tries < 3 && format!("{e:#}").contains("changed during sync") => {
+                            tries += 1;
+                            tokio::time::sleep(std::time::Duration::from_secs(tries)).await;
+                        }
+                        Err(e) => return Err(e.context("the build succeeded, but its binaries could not be copied back")),
+                    }
+                }
             } else {
                 // Fallback: plain full-file downloads.
                 let mut got = Vec::new();
@@ -701,6 +802,22 @@ impl Context {
     }
 }
 
+/// A remote exit code as ours; never a failure turned into 0.
+fn exit_code(code: u32) -> u8 {
+    u8::try_from(code).unwrap_or(1)
+}
+
+/// `cmd` for the remote shell, stopped with all it started when the
+/// connection's stdin closes. Keeps its exit code.
+fn tied_to_stdin(cmd: &str) -> String {
+    // `set -m` gives the command a process group of its own to signal.
+    format!(
+        "exec 3<&0; set -m 2>/dev/null; ( {cmd} ) </dev/null 3<&- & p=$!; set +m 2>/dev/null; \
+         ( cat <&3; kill -TERM -$p || kill -TERM $p; sleep 5; kill -KILL -$p ) >/dev/null 2>&1 & w=$!; \
+         wait $p; r=$?; kill $w 2>/dev/null; exit $r"
+    )
+}
+
 /// `KEY=VALUE` → `KEY=***` for status output (env values are often secrets).
 pub(crate) fn mask_env(kv: &str) -> String {
     match kv.split_once('=') {
@@ -722,7 +839,8 @@ fn apply_remote_lockfile(root: &Path, remote: &[u8], update: bool) -> Result<()>
     if std::fs::read(&local).unwrap_or_default() == remote {
         return Ok(());
     }
-    if update {
+    // With no lockfile here, cargo would have written this one.
+    if update || !local.exists() {
         let tmp = root.join(".cargo-remote-lockfile-tmp");
         std::fs::write(&tmp, remote)?;
         std::fs::rename(&tmp, &local)?;
