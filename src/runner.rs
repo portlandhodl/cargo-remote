@@ -747,23 +747,22 @@ impl Context {
             std::fs::create_dir_all(&dest)?;
             let mut progress = Progress::new("copy-back", &self.runner);
             progress.set_totals(None, Some(files.len() as u64));
-            let names = if let Some(agent_q) = self.ensure_agent().await? {
-                // Another run may replace a binary as we read it.
-                let mut tries = 0;
-                loop {
-                    let mut agent = Agent::start(ssh, &agent_q).await?;
-                    match agent.fetch(&self.remote_dir(), &files, &dest, &mut progress).await {
-                        Ok(got) => {
-                            agent.quit().await?;
-                            break got;
-                        }
-                        Err(e) if tries < 3 && format!("{e:#}").contains("changed during sync") => {
-                            tries += 1;
-                            tokio::time::sleep(std::time::Duration::from_secs(tries)).await;
-                        }
-                        Err(e) => return Err(e.context("the build succeeded, but its binaries could not be copied back")),
-                    }
+            // The build is done by now: losing its binaries to a problem in
+            // the delta transfer would waste it, so that falls back to
+            // plain downloads instead of failing the command.
+            let via_agent = match self.fetch_by_agent(&files, &dest, &mut progress).await {
+                Ok(got) => got,
+                Err(e) => {
+                    progress.clear_status();
+                    eprintln!(
+                        "cargo-remote: delta copy-back failed ({}); downloading the files whole instead",
+                        display_safe(&format!("{e:#}"))
+                    );
+                    None
                 }
+            };
+            let names = if let Some(got) = via_agent {
+                got
             } else {
                 // Fallback: plain full-file downloads.
                 let mut got = Vec::new();
@@ -792,6 +791,27 @@ impl Context {
 
         self.copy_back_lockfile().await?;
         Ok(())
+    }
+
+    /// Fetch `files` by delta; None when no agent runs on the server.
+    async fn fetch_by_agent(&self, files: &[String], dest: &Path, progress: &mut Progress) -> Result<Option<Vec<String>>> {
+        let Some(agent_q) = self.ensure_agent().await? else { return Ok(None) };
+        // Another run may replace a binary as we read it.
+        let mut tries = 0;
+        loop {
+            let mut agent = Agent::start(self.require_ssh()?, &agent_q).await?;
+            match agent.fetch(&self.remote_dir(), files, dest, progress).await {
+                Ok(got) => {
+                    agent.quit().await?;
+                    return Ok(Some(got));
+                }
+                Err(e) if tries < 3 && format!("{e:#}").contains("changed during sync") => {
+                    tries += 1;
+                    tokio::time::sleep(std::time::Duration::from_secs(tries)).await;
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn copy_back_lockfile(&self) -> Result<()> {

@@ -47,6 +47,9 @@ ok "in little memory ($(($(tail -1 "$W/mem")/1024)) MB)" "$(($(tail -1 "$W/mem")
 on "mkdir -p ~/$R/app/target/debug && cp ~/$R/app/big.bin ~/$R/app/target/debug/huge && chmod +x ~/$R/app/target/debug/huge"; rm "$P/big.bin"
 cr build >/dev/null 2>&1; ok "and comes back" "$(sha256sum < "$P/target/debug/huge")" "$(on "sha256sum < ~/$R/app/target/debug/huge")"; on "rm ~/$R/app/target/debug/huge"
 
+# A finished build isn't lost to a broken agent.
+on "cd ~/$R/.cargo-remote && for a in agent-*; do mv \$a \$a.real; printf '#!/bin/sh\n[ \"\$2\" = --version ] && exec %s.real \"\$@\"\nexit 1\n' ~/$R/.cargo-remote/\$a > \$a; chmod 755 \$a; done"
+rm -f "$P/target/debug/app"; cr build --no-sync 2>/dev/null; ok "binaries come back without the agent" "$("$P"/target/debug/app)" two; on "cd ~/$R/.cargo-remote && rm -f agent-*"
 cr build -- --profile dev 2>/dev/null; ok "--profile dev" $? 0
 rm -f "$P/target/release/app"; cr build --release >/dev/null 2>&1; ok "--release" "$("$P"/target/release/app)" two
 echo 'fn main() { broken }' > "$P/src/main.rs"; cr build >/dev/null 2>&1; ok "a failing build fails" $? 101
